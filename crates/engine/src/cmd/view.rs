@@ -49,14 +49,14 @@ pub fn commands() -> Vec<C> {
         }).roles(&[]).effects(crate::policy::Effects::NONE)
         .params(r#"{"mode": "none"|"distance", "distance"?: metres from the view's centre}"#),
         C::new("map.terrain", "Terrain", "View › Scene", terrain).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Network)).params(
-            r##"{"layer"?: a DEM raster layer (heights in metres; without layer or tiles, and no terrain yet, the active layer when it is a raster) | "tiles"?: elevation tile URL with {z}/{x}/{y}, "encoding"?: "terrarium"|"mapbox" (tiles; default terrarium), "exaggeration"?: 0 to 20 (default 1, or the terrain's), "block"?: a block diagram {"extent"?: "layer" (the DEM's extent, default) | [xmin, ymin, xmax, ymax] in map units (needed over tiles), "depth"?: metres from the lowest ground to the base (default half the relief, at least 100), "walls"?: "#RRGGBB" (default #C8B89A)}, or false to take it off (default: as it was), "water"?: water bodies drawn flat at their level {"layer": a polygon layer, "level"?: a numeric field of levels in metres (default: each polygon's lowest height along its shore), "glint"?: 0 to 1, how brightly a tilted view's water shines where it reflects the sun toward the eye (default 0.3; 0: none), "shore"?: 0 to 1, how dark the band along the water's shore is at the outline, fading a few pixels inside it (default 0.35; 0: none)}, or false to take it off (default: as it was), "off"?: true}"##,
+            r##"{"layer"?: a DEM raster layer (heights in metres; without layer or tiles, and no terrain yet, the active layer when it is a raster) | "tiles"?: elevation tile URL with {z}/{x}/{y}, "encoding"?: "terrarium"|"mapbox" (tiles; default terrarium), "exaggeration"?: 0 to 20 (default 1, or the terrain's), "block"?: a block diagram {"extent"?: "layer" (the DEM's extent, default) | [xmin, ymin, xmax, ymax] in map units (needed over tiles), "depth"?: metres from the lowest ground to the base (default half the relief, at least 100), "walls"?: "#RRGGBB" (default #C8B89A) | {"color"?: "#RRGGBB" (default #C8B89A), "layer"?: a polygon layer that holds all its features (not one read a view at a time; it may be hidden): its symbology colours the walls where its polygons meet the block's edge, and the walls are color off its polygons}, "shape"?: "box" (default) | "circle" (the largest circle in the box, its walls round it) | {"layer": a polygon layer, "where"?: sql (picks its polygons, as a definition query)} (the ground inside the polygons, each hole a well with its own walls and its floor at the base, the box round them: no extent), "radius"?: a circle's radius in map units (default: the largest in the box), "water"?: the terrain's water shown in the walls' section {"depth"?: metres from the level to the floor, "field"?: a numeric field of the water layer holding each one's depth, "bed"?: a raster layer of the bed's heights in metres on the DEM's datum (the floor where it has data, never above the level; elsewhere the field's depth or the depth)} (one of them needed), or false}, keys left out stay as the block had them and null puts one back to its default (a new block takes the defaults), and the block's "water" is given whole each time, replacing the old, or false to take it off (default: as it was), "water"?: water bodies drawn flat at their level {"layer": a polygon layer, "level"?: a numeric field of levels in metres (default: each polygon's lowest height along its shore), "glint"?: 0 to 1, how brightly a tilted view's water shines where it reflects the sun toward the eye (default 0.3; 0: none), "shore"?: 0 to 1, how dark the band along the water's shore is at the outline, fading a few pixels inside it (default 0.35; 0: none)}, or false to take it off (default: as it was), "off"?: true}"##,
         ),
         C::new("map.exportOrbit", "Export Orbit", "View › Scene", |s, p| super::exports::write_here(s, p, "map.exportOrbit")).inputs(orbit_inputs).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files))
             .view()
             .params(r#"{"path": "*.gif" | "*.zip" (PNG frames), "frames"?: 1 to 2000 (default 60), "turn"?: degrees the bearing turns by over the frames (default 360, once round; negative turns the other way), "width"?, "height"?: points, 64 to 4096 (default 640 × 400), "dpi"?: 48 to 600 (default 96), "speed"?: milliseconds a GIF frame shows for (default 50; a GIF keeps it to the hundredth of a second)}"#),
         C::new("map.exportBlock", "Export Block", "View › Scene", |s, p| super::exports::write_here(s, p, "map.exportBlock")).inputs(orbit_inputs).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files))
             .view()
-            .params(r#"{"path": "*.glb" | "*.gltf" (a 3D model of the map's block diagram: the ground with the map as its texture, the walls and the base), "texture"?: pixels on the block's longer side, 256 to 8192 (default 4096)}"#),
+            .params(r#"{"path": "*.glb" | "*.gltf" (a 3D model of the map's block diagram: the ground with the map as its texture, the walls (in their colour, or each side with a picture of the classes and patterns a walls layer gives it) and the base), "texture"?: pixels on the block's longer side, 256 to 8192 (default 4096)}"#),
         C::new("map.displayType", "Display Type", "View › Options", |s, p| {
             let fast = match ps(p, "mode").ok_or("mode is required")? {
                 "quality" => false,
@@ -246,9 +246,9 @@ fn orbit_params(p: &Value) -> Result<Orbit, String> {
 /// the copy left out is said by the session's own landing check (`notice_landed_rasters`, after
 /// each command and on each frame of the app), not frame by frame here.
 pub(crate) fn orbit_work(s: &Session, p: &Value) -> Result<super::exports::Work, String> {
-    // Files are written by the desktop app; the browser's go through its services.
-    if cfg!(target_arch = "wasm32") {
-        return Err("exporting an orbit needs the desktop app".into());
+    // Refused where files are downloaded: the web app draws no animations ([`super::time::animate`]).
+    if s.downloads_files() {
+        return Err("the web app can't export an orbit; open the project in the desktop app and export it there".into());
     }
     let path = ps(p, "path").ok_or("path is required (a .gif, or a .zip of PNG frames)")?.to_string();
     let lower = path.to_ascii_lowercase();
@@ -306,12 +306,20 @@ fn walk(s: &mut Session, p: &Value) -> CmdResult {
 /// A block diagram's settings (#1914) from `map.terrain`'s `"block"` object: the shape read here,
 /// the values checked by [`rustgis_map::view::TerrainBlock::check`] (as a saved project's are),
 /// and the walls' layer as the water's is ([`polygon_layer`]).
-fn terrain_block(s: &Session, b: &serde_json::Map<String, Value>) -> Result<rustgis_map::view::TerrainBlock, String> {
-    if let Some(k) = b.keys().find(|k| !matches!(k.as_str(), "extent" | "depth" | "walls")) {
-        return Err(format!("block has no '{k}' (extent, depth, walls)"));
+///
+/// Keys left out keep `base`'s values (the defaults without one); `null` puts one back to its default.
+fn terrain_block(
+    s: &Session,
+    b: &serde_json::Map<String, Value>,
+    base: Option<&rustgis_map::view::TerrainBlock>,
+) -> Result<rustgis_map::view::TerrainBlock, String> {
+    use rustgis_map::view::{BLOCK_WALLS, BlockShape};
+    if let Some(k) = b.keys().find(|k| !matches!(k.as_str(), "extent" | "depth" | "walls" | "shape" | "radius" | "water")) {
+        return Err(format!("block has no '{k}' (extent, depth, walls, shape, radius, water)"));
     }
-    let extent = match b.get("extent") {
-        None | Some(Value::Null) => None,
+    let mut extent = match b.get("extent") {
+        None => base.and_then(|b| b.extent),
+        Some(Value::Null) => None,
         Some(Value::String(s)) if s.eq_ignore_ascii_case("layer") => None,
         Some(Value::Array(a)) => {
             let e: Vec<f64> = a.iter().filter_map(Value::as_f64).filter(|v| v.is_finite()).collect();
@@ -323,32 +331,173 @@ fn terrain_block(s: &Session, b: &serde_json::Map<String, Value>) -> Result<rust
         Some(_) => return Err("block's extent is \"layer\" or [xmin, ymin, xmax, ymax]".into()),
     };
     let depth = match b.get("depth") {
-        None | Some(Value::Null) => None,
+        None => base.and_then(|b| b.depth),
+        Some(Value::Null) => None,
         Some(v) => Some(v.as_f64().ok_or("block's depth is metres, 0 to 20000")?),
     };
-    let color = |c: Option<&Value>| match c {
-        None | Some(Value::Null) => Ok(rustgis_map::view::BLOCK_WALLS),
+    let color = |c: Option<&Value>, left_out: rustgis_map::Rgba| match c {
+        None => Ok(left_out),
+        Some(Value::Null) => Ok(BLOCK_WALLS),
         Some(Value::String(c)) => rustgis_map::Rgba::from_hex(c).ok_or("block's walls is an opaque colour, #RRGGBB"),
         Some(_) => Err("block's walls is a colour, #RRGGBB, or {\"color\"?, \"layer\"?}"),
     };
     // A colour, or the colour and a polygon layer that colours the walls where it has a polygon.
+    let (kept_color, kept_layer) = base.map_or((BLOCK_WALLS, None), |b| (b.walls, b.walls_layer.clone()));
     let (walls, walls_layer) = match b.get("walls") {
+        None => (kept_color, kept_layer),
+        Some(Value::Null) => (BLOCK_WALLS, None),
         Some(Value::Object(w)) => {
             if let Some(k) = w.keys().find(|k| !matches!(k.as_str(), "color" | "layer")) {
                 return Err(format!("block's walls has no '{k}' (color, layer)"));
             }
             let layer = match w.get("layer") {
-                None | Some(Value::Null) => None,
+                None => kept_layer,
+                Some(Value::Null) => None,
                 Some(Value::String(n)) => Some(polygon_layer(s, n, "block's walls", "the units the walls show")?),
                 Some(_) => return Err("block's walls' layer is a polygon layer's name".into()),
             };
-            (color(w.get("color"))?, layer)
+            (color(w.get("color"), kept_color)?, layer)
         }
-        other => (color(other)?, None),
+        // A plain colour takes the walls' layer off.
+        other => (color(other, BLOCK_WALLS)?, None),
     };
-    let block = rustgis_map::view::TerrainBlock { extent, depth, walls, walls_layer };
+    // The water in the walls' section (#2317): its depth, or the water layer's field holding it
+    // (checked against the terrain's water once that is known, in `terrain`).
+    let water = match b.get("water") {
+        None => base.and_then(|b| b.water.clone()),
+        Some(Value::Null | Value::Bool(false)) => None,
+        Some(Value::Object(w)) => {
+            if let Some(k) = w.keys().find(|k| !matches!(k.as_str(), "depth" | "field" | "bed")) {
+                return Err(format!("block's water has no '{k}' (depth, field, bed)"));
+            }
+            let depth = match w.get("depth") {
+                None | Some(Value::Null) => None,
+                Some(v) => Some(v.as_f64().ok_or("block's water depth is metres, 0 to 20000")?),
+            };
+            let field = match w.get("field") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(f)) if !f.trim().is_empty() => Some(f.trim().to_string()),
+                Some(_) => return Err("block's water field is a numeric field of the water layer".into()),
+            };
+            // A raster of the bed's heights (#2434), checked against the block's box in `terrain`.
+            let bed = match w.get("bed") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(n)) if !n.trim().is_empty() => Some(bed_layer(s, n)?),
+                Some(_) => return Err("block's water bed is a raster layer of the bed's heights".into()),
+            };
+            Some(rustgis_map::view::BlockWater { depth, field, bed })
+        }
+        Some(_) => return Err("block's water is {\"depth\"?, \"field\"?, \"bed\"?}, or false".into()),
+    };
+    // The outline inside the box (#2318): the box itself, or the circle in it.
+    // A round block's radius is kept, as the shape is, when the call gives neither.
+    let kept_radius = base.and_then(|b| match b.shape {
+        BlockShape::Circle { radius } => radius,
+        _ => None,
+    });
+    let radius = match b.get("radius") {
+        None => kept_radius,
+        Some(Value::Null) => None,
+        Some(v) => Some(v.as_f64().ok_or("block's radius is metres (map units)")?),
+    };
+    let shape = match b.get("shape") {
+        None => match base.map(|b| &b.shape) {
+            Some(BlockShape::Circle { .. }) => BlockShape::Circle { radius },
+            Some(other) => other.clone(),
+            None => BlockShape::Box,
+        },
+        Some(Value::Null) => BlockShape::Box,
+        Some(Value::String(s)) if s.eq_ignore_ascii_case("box") => BlockShape::Box,
+        Some(Value::String(s)) if s.eq_ignore_ascii_case("circle") => BlockShape::Circle { radius },
+        Some(Value::Object(o)) => block_polygons(s, o)?,
+        Some(_) => return Err("block's shape is \"box\", \"circle\" or {\"layer\", \"where\"?}".into()),
+    };
+    // "extent": "layer" names the DEM's box, which a block cut to polygons doesn't take; one kept
+    // from before is dropped, as the polygons' box is the block's.
+    if matches!(shape, BlockShape::Polygon { .. }) {
+        if b.get("extent").is_some_and(|e| !e.is_null()) {
+            let kept = if b.contains_key("shape") {
+                ""
+            } else {
+                " (the block's shape is the one kept from before, and \"shape\": \"box\" takes the polygons off)"
+            };
+            return Err(format!("a block cut to polygons takes their box: give no extent{kept}"));
+        }
+        extent = None;
+    }
+    // Only a radius this call gives is refused; one kept from a round block just goes with its shape.
+    if b.get("radius").is_some_and(|r| !r.is_null()) && !matches!(shape, BlockShape::Circle { .. }) {
+        return Err("block's radius is a circle's: give \"shape\": \"circle\" too".into());
+    }
+    let block = rustgis_map::view::TerrainBlock { extent, depth, walls, walls_layer, shape, water };
     block.check()?;
     Ok(block)
+}
+
+/// The name of the raster layer `name` a block's water reads its bed's heights from (#2434),
+/// checked: a raster layer of a name of its own.
+fn bed_layer(s: &Session, name: &str) -> Result<String, String> {
+    let name = name.trim();
+    let l = s.map().layer_by_name(name).ok_or_else(|| format!("no layer '{name}' (the block's water bed)"))?;
+    if l.raster.is_none() {
+        return Err(format!("'{name}' isn't a raster layer (the block's water bed: heights of the bed in metres)"));
+    }
+    if s.map().layers.iter().filter(|o| o.name.eq_ignore_ascii_case(name)).count() > 1 {
+        return Err(format!("more than one layer is called '{name}': give the block's water bed a name of its own, then try again"));
+    }
+    Ok(l.name.clone())
+}
+
+/// A block cut to polygons (#2318) from `"shape": {"layer", "where"?}`: a polygon layer as the
+/// water's ([`polygon_layer`]) and a `where` that reads and picks a polygon among the rows its
+/// definition query keeps.
+fn block_polygons(s: &Session, o: &serde_json::Map<String, Value>) -> Result<rustgis_map::view::BlockShape, String> {
+    if let Some(k) = o.keys().find(|k| !matches!(k.as_str(), "layer" | "where")) {
+        return Err(format!("block's shape has no '{k}' (layer, where)"));
+    }
+    let name = o.get("layer").and_then(Value::as_str).ok_or("block's shape needs a layer: a polygon layer of the outline")?;
+    let name = polygon_layer(s, name, "block's shape", "the outline the block is cut to")?;
+    let filter = match o.get("where") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(w)) if w.trim().is_empty() => None,
+        Some(Value::String(w)) => Some(w.trim().to_string()),
+        Some(_) => return Err("block's shape's where is an expression, as a definition query".into()),
+    };
+    let l = s.map().layer_by_name(&name).ok_or_else(|| format!("no layer '{name}'"))?;
+    rustgis_data::rows::Query::compile(filter.as_deref(), &l.dataset).map_err(|e| format!("block's shape's where: {e}"))?;
+    // The outline read here (one pass over the layer's rows and the picked rings' corners) is
+    // kept for the frames that follow.
+    if rustgis_render::terrain::Outline::of(s.map(), &name, filter.as_deref()).is_none() {
+        return Err(match &filter {
+            Some(w) => format!("block's shape: no polygon of '{name}' with an area matches {w}"),
+            None => format!("block's shape: '{name}' has no polygon with an area to cut the block to"),
+        });
+    }
+    Ok(rustgis_map::view::BlockShape::Polygon { layer: name, filter })
+}
+
+/// What simplifying a polygon block's outline lost: rings narrower than the spacing, and corners
+/// past a third of the finest mesh cell or its smallest rings, to stay under 65 535 sides (said
+/// when it is set and when a project opens), and holes left out as they lay outside their own
+/// polygon.
+pub(crate) fn outline_simplified(layer: &str, o: &rustgis_render::terrain::Outline) -> Option<String> {
+    let (spacing, coarsened) = o.spacing();
+    // Rings narrower than the spacing, with no area left once thinned (#2318).
+    let narrow =
+        (o.narrow() > 0).then(|| format!("{} ring(s) of '{layer}' narrower than {spacing:.0} m were left out of the block", o.narrow()));
+    let stray = (o.stray() > 0)
+        .then(|| format!("{} hole(s) of '{layer}' lying outside their own polygon's outer ring were left out (not cut)", o.stray()));
+    let merged = match o.dropped() {
+        0 if !coarsened => None,
+        n => {
+            let left = if n == 0 { String::new() } else { format!(", and its {n} smallest ring(s) were left out") };
+            Some(format!(
+                "the outline of '{layer}' the block is cut to has too many corners: corners up to {spacing:.0} m apart were merged (less in smaller rings){left}, to stay under 65535 sides"
+            ))
+        }
+    };
+    let said: Vec<String> = [merged, narrow, stray].into_iter().flatten().collect();
+    (!said.is_empty()).then(|| said.join("; "))
 }
 
 /// The name of the polygon layer `name` for `what` (water, a block's walls), checked: a polygon
@@ -411,20 +560,25 @@ fn terrain_water(s: &Session, w: &serde_json::Map<String, Value>) -> Result<rust
 /// (#1915) it reads the water's shores over a DEM layer for its notices, bounded by the render
 /// crate's `MAX_SHORE_SAMPLES` heights, with no progress or Cancel; the read is kept, so the
 /// frames that follow draw from it instead of reading the shores again. Over elevation tiles it
-/// reads no height (the coarse count comes from the shapes).
+/// reads no height (the coarse count comes from the shapes). With a block cut to polygons
+/// (#2318) it reads them once, as the water's shores: one pass over the layer's rows and each
+/// picked ring's corners once, kept (`Outline::of`) for the frames that follow, which read it
+/// again only after the layer is edited.
 fn terrain(s: &mut Session, p: &Value) -> CmdResult {
     use rustgis_map::view::{MAX_EXAGGERATION, Terrain, TerrainEncoding, TerrainSource};
     if p.get("off").and_then(Value::as_bool) == Some(true) {
         s.map_mut().view.terrain = None;
         return Ok(json!({"terrain": null}));
     }
-    // Left out, the block stays as it was; false or null takes it off.
+    // Left out, the block stays as it was; an object changes only the keys it gives (`true` is one
+    // with none); false or null takes it off.
+    let base = s.map().view.terrain.as_ref().and_then(|t| t.block.clone());
     let block = match p.get("block") {
         None => None,
         Some(Value::Null | Value::Bool(false)) => Some(None),
-        Some(Value::Bool(true)) => Some(Some(terrain_block(s, &serde_json::Map::new())?)),
-        Some(Value::Object(b)) => Some(Some(terrain_block(s, b)?)),
-        Some(_) => return Err("block is an object {\"extent\"?, \"depth\"?, \"walls\"?}, or false to take it off".into()),
+        Some(Value::Bool(true)) => Some(Some(terrain_block(s, &serde_json::Map::new(), base.as_ref())?)),
+        Some(Value::Object(b)) => Some(Some(terrain_block(s, b, base.as_ref())?)),
+        Some(_) => return Err("block is an object (extent, depth, walls, shape, radius, water), or false to take it off".into()),
     };
     // Left out (or null, as for the exaggeration), the water stays as it was; false takes it off
     // (#1915).
@@ -432,7 +586,7 @@ fn terrain(s: &mut Session, p: &Value) -> CmdResult {
         None | Some(Value::Null) => None,
         Some(Value::Bool(false)) => Some(None),
         Some(Value::Object(w)) => Some(Some(terrain_water(s, w)?)),
-        Some(_) => return Err("water is an object {\"layer\", \"level\"?}, or false to take it off".into()),
+        Some(_) => return Err("water is an object (layer, level, glint, shore), or false to take it off".into()),
     };
     let exaggeration = match p.get("exaggeration").filter(|v| !v.is_null()) {
         Some(_) => {
@@ -489,8 +643,8 @@ fn terrain(s: &mut Session, p: &Value) -> CmdResult {
             // A block cut to the old DEM's extent doesn't carry over to elevation tiles, which
             // have none (the result shows it gone); one with its own box does.
             block_cut =
-                block.is_none() && old_block.as_ref().is_some_and(|b| b.extent.is_none()) && matches!(source, TerrainSource::Tiles { .. });
-            let old_block = old_block.filter(|b| b.extent.is_some() || matches!(source, TerrainSource::Layer(_)));
+                block.is_none() && old_block.as_ref().is_some_and(|b| !b.own_box()) && matches!(source, TerrainSource::Tiles { .. });
+            let old_block = old_block.filter(|b| b.own_box() || matches!(source, TerrainSource::Layer(_)));
             Terrain {
                 source,
                 exaggeration: exaggeration.or(old_exaggeration).unwrap_or(1.0),
@@ -521,7 +675,7 @@ fn terrain(s: &mut Session, p: &Value) -> CmdResult {
         "water": t.water.as_ref().map(|w| json!({"layer": w.layer, "level": w.level, "glint": w.glint, "shore": w.shore})),
     });
     // Over elevation tiles there is no layer's extent to cut the block to.
-    if matches!(t.source, TerrainSource::Tiles { .. }) && t.block.as_ref().is_some_and(|b| b.extent.is_none()) {
+    if matches!(t.source, TerrainSource::Tiles { .. }) && t.block.as_ref().is_some_and(|b| !b.own_box()) {
         if let Some(old) = old_terrain {
             m.view.terrain = Some(old);
         }
@@ -538,20 +692,38 @@ fn terrain(s: &mut Session, p: &Value) -> CmdResult {
         _ => None,
     };
     // A block this call leaves out is the one the terrain had: the refusal says so, and how to take it off.
-    let kept = if block.is_none() { "; the block is the one kept from before, and \"block\": false takes it off" } else { "" };
-    let refused = match (&dem_box, t.block.as_ref().and_then(|b| b.extent)) {
-        // A DEM whose corners give no box (one off the map's world, say) would draw no block.
-        (Some((n, None, _)), None) => Some(format!(
-            "no box fits inside '{n}'s extent on the map: give the block an extent [xmin, ymin, xmax, ymax]{kept} (Terrain stays as it was)"
-        )),
-        // A box off the DEM would draw nothing. A box inside its footprint but off its inner box
-        // still draws the ground it reaches (a DEM turned by its projection has corners beyond it).
-        (Some((n, _, Some(d))), Some(e)) if e[2] <= d[0] || e[0] >= d[2] || e[3] <= d[1] || e[1] >= d[3] => Some(format!(
-            "block's extent doesn't overlap '{n}' (its corners are [{:.0}, {:.0}, {:.0}, {:.0}] in Web Mercator metres{kept}; Terrain stays as it was)",
-            d[0], d[1], d[2], d[3]
-        )),
+    let given = |k: &str| matches!(p.get("block"), Some(Value::Object(b)) if b.contains_key(k));
+    let kept = match &block {
+        None => "; the block is the one kept from before, and \"block\": false takes it off",
+        Some(Some(b)) if b.extent.is_some() && !given("extent") => {
+            "; the block's extent is the one kept from before, and \"extent\": null puts it back to the DEM's"
+        }
+        Some(Some(b)) if matches!(b.shape, rustgis_map::view::BlockShape::Polygon { .. }) && !given("shape") => {
+            "; the block's shape is the one kept from before, and \"shape\": \"box\" takes the polygons off"
+        }
+        _ => "",
+    };
+    // A block cut to polygons (#2318) is checked on the box round them, refused when they can't
+    // be read (a block kept from before whose layer changed).
+    let own = t.block.as_ref().and_then(|b| super::terrain_blocks::own_box(m, b));
+    let outline = match t.block.as_ref().map(|b| &b.shape) {
+        Some(rustgis_map::view::BlockShape::Polygon { layer, filter }) => {
+            let Some(o) = rustgis_render::terrain::Outline::of(m, layer, filter.as_deref()) else {
+                let e =
+                    format!("the block's polygons in '{layer}' can't be read: none with an area matches{kept} (Terrain stays as it was)");
+                if let Some(old) = old_terrain {
+                    m.view.terrain = Some(old);
+                }
+                return Err(e);
+            };
+            Some((layer.clone(), o))
+        }
         _ => None,
     };
+    // A DEM whose corners give no box (one off the map's world, say) would draw no block, nor
+    // would a box off the DEM. A box inside its footprint but off its inner box still draws the
+    // ground it reaches (a DEM turned by its projection has corners beyond it).
+    let refused = super::project::off_dem(own, dem_box.as_ref()).map(|e| format!("{e}{kept} (Terrain stays as it was)"));
     if let Some(e) = refused {
         if let Some(old) = old_terrain {
             m.view.terrain = Some(old);
@@ -562,7 +734,7 @@ fn terrain(s: &mut Session, p: &Value) -> CmdResult {
     // checked by notice_landed_rasters before their next frame, or after a successful command.
     if let (TerrainSource::Layer(name), Some(block)) = (&t.source, &t.block)
         && let Some(raster) = m.layer_by_name(name).and_then(|layer| layer.raster.as_ref()).and_then(|raster| raster.data.as_ref())
-        && let Err(reason) = super::terrain_blocks::check(&crate::project::short_name(name), raster, block.extent)
+        && let Err(reason) = super::terrain_blocks::check(&crate::project::short_name(name), raster, block.extent.or(own))
     {
         if let Some(old) = old_terrain {
             m.view.terrain = Some(old);
@@ -572,8 +744,9 @@ fn terrain(s: &mut Session, p: &Value) -> CmdResult {
     // The box the block is cut to, as numbers: the DEM's (an approximation for one turned by its
     // projection) when none was given.
     out["block"] = t.block.as_ref().map_or(Value::Null, |b| {
-        let (extent, from) = match (b.extent, dem_box.as_ref().and_then(|d| d.1)) {
-            (Some(e), _) => (json!(e), "box"),
+        let (extent, from) = match (b.extent.or(own), dem_box.as_ref().and_then(|d| d.1)) {
+            (Some(e), _) if b.extent.is_some() => (json!(e), "box"),
+            (Some(e), _) => (json!(e), "shape"),
             (None, Some(d)) => (json!(d), "layer"),
             (None, None) => (json!("layer"), "layer"),
         };
@@ -581,8 +754,22 @@ fn terrain(s: &mut Session, p: &Value) -> CmdResult {
             Some(l) => json!({"color": b.walls.hex(), "layer": l}),
             None => json!(b.walls.hex()),
         };
-        json!({"extent": extent, "extent_from": from, "depth": b.depth, "walls": walls})
+        // A circle's radius as drawn: the largest in the box when none is given or a larger one is
+        // (`radius_capped`), when the box is known.
+        let largest = b.extent.or(dem_box.as_ref().and_then(|d| d.1)).map(|[x0, y0, x1, y1]| (x1 - x0).min(y1 - y0) / 2.0);
+        let (shape, radius, capped) = match (&b.shape, largest) {
+            (rustgis_map::view::BlockShape::Box, _) => (json!("box"), None, None),
+            (rustgis_map::view::BlockShape::Circle { radius: Some(r) }, Some(l)) => (json!("circle"), Some(r.min(l)), Some(*r > l)),
+            (rustgis_map::view::BlockShape::Circle { radius }, l) => (json!("circle"), radius.or(l), Some(false)),
+            (rustgis_map::view::BlockShape::Polygon { layer, filter }, _) => (json!({"layer": layer, "where": filter}), None, None),
+        };
+        json!({"extent": extent, "extent_from": from, "depth": b.depth, "walls": walls, "shape": shape, "radius": radius, "radius_capped": capped, "water": b.water})
     });
+    // A polygon block's outline as drawn: its sides and how near its corners were let lie.
+    if let Some((_, o)) = &outline {
+        let (spacing, coarsened) = o.spacing();
+        out["block"]["outline"] = json!({"sides": o.side_count(), "spacing": spacing, "coarsened": coarsened, "dropped": o.dropped(), "holes": o.holes(), "stray": o.stray(), "narrow": o.narrow()});
+    }
     if matches!(t.source, TerrainSource::Layer(_)) && t.block.is_some() && dem_box.is_none() {
         out["block"]["pendingDem"] = json!(true);
     }
@@ -625,18 +812,105 @@ fn terrain(s: &mut Session, p: &Value) -> CmdResult {
         }
         return Err(e);
     }
+    // And its water's bed (#2434): the map draws no bed with two layers of its name.
+    if let Some(l) = t.block.as_ref().and_then(|b| b.water.as_ref()).and_then(|w| w.bed.as_ref())
+        && m.layers.iter().filter(|o| o.name.eq_ignore_ascii_case(l)).count() > 1
+    {
+        let e = format!(
+            "more than one layer is called '{l}': give the block's water bed a name of its own, then try again (Terrain stays as it was)"
+        );
+        if let Some(old) = old_terrain {
+            m.view.terrain = Some(old);
+        }
+        return Err(e);
+    }
+    // The water a block's walls cut (#2317), when this call sets the block or the terrain's water
+    // (a block kept from before is checked against new water too): the terrain's water, and the
+    // depth field a numeric field of its layer. How many of the polygons its definition query
+    // keeps have no depth is said.
+    let mut no_depth = None;
+    let block_water = t.block.as_ref().and_then(|b| b.water.as_ref()).filter(|_| block.is_some() || water.is_some());
+    if let Some(bw) = block_water {
+        let checked = (|| {
+            let w = t.water.as_ref().ok_or(
+                "block's water shows the terrain's water in the walls: give the terrain a water layer, or take the block's water off with \"block\": {\"water\": false}",
+            )?;
+            let l = m.layer_by_name(&w.layer).ok_or_else(|| format!("no layer '{}'", w.layer))?;
+            let Some(f) = &bw.field else { return Ok(None) };
+            let i = l.dataset.field_index(f).ok_or_else(|| format!("'{}' has no field '{f}' (the block's water depths)", l.name))?;
+            if !l.dataset.fields.get(i).is_some_and(|field| field.ty.is_numeric()) {
+                return Err(format!("block's water field '{f}' isn't numeric (depths in metres)"));
+            }
+            let keep = l.query_rows(&l.dataset);
+            let missing = |(row, v): &(usize, &rustgis_data::Value)| {
+                keep.as_ref().is_none_or(|k| k.get(*row).copied().unwrap_or(false)) && v.as_f64().is_none_or(|d| !d.is_finite() || d <= 0.0)
+            };
+            let n = if bw.depth.is_some() { 0 } else { l.dataset.features.column(i).enumerate().filter(missing).count() };
+            Ok((n > 0).then(|| (n, l.name.clone(), f.clone())))
+        })();
+        // Its bed (#2434), when this call sets the block (its box can move off a bed it keeps):
+        // overlapping the block's box once the raster's data is there (a bed still being read
+        // gives no floor until it is, the walls showing the depth or field meanwhile). A bed kept
+        // from before whose layer went, or no longer is a raster, isn't refused: that was said,
+        // and a raster layer of that name brings it back.
+        let checked = checked.and_then(|n| {
+            let Some(bed) = bw.bed.as_deref().filter(|_| block.is_some()) else { return Ok(n) };
+            let layer = m.layer_by_name(bed);
+            if !given("water") && layer.is_none_or(|l| l.raster.is_none()) {
+                return Ok(n);
+            }
+            let l = layer.ok_or_else(|| format!("no layer '{bed}' (the block's water bed){kept}"))?;
+            let raster = l.raster.as_ref().ok_or_else(|| format!("'{bed}' isn't a raster layer (the block's water bed){kept}"))?;
+            let boxed = t.block.as_ref().and_then(|b| b.extent.or(own)).or_else(|| dem_box.as_ref().and_then(|d| d.1));
+            if let (Some(data), Some([x0, y0, x1, y1])) = (raster.data.as_ref(), boxed) {
+                let Some(f) = rustgis_render::terrain::raster_footprint(data) else {
+                    return Err(format!("'{bed}' can't be placed on the map (the block's water bed){kept}"));
+                };
+                if x1 <= f[0] || x0 >= f[2] || y1 <= f[1] || y0 >= f[3] {
+                    return Err(format!(
+                        "the block's water bed '{bed}' doesn't overlap the block's box: its footprint spans [{:.0}, {:.0}, {:.0}, {:.0}] in Web Mercator metres{kept}",
+                        f[0], f[1], f[2], f[3]
+                    ));
+                }
+            }
+            Ok(n)
+        });
+        match checked {
+            Ok(n) => no_depth = n,
+            Err(e) => {
+                if let Some(old) = old_terrain {
+                    m.view.terrain = Some(old);
+                }
+                return Err(format!("{e} (Terrain stays as it was)"));
+            }
+        }
+    }
     let heights_from = match &t.source {
         TerrainSource::Layer(n) => Some(n.clone()),
         TerrainSource::Tiles { .. } => None,
     };
     let water_layer = t.water.as_ref().filter(|_| water.is_some()).map(|w| w.layer.clone());
+    let t_bed = t.block.as_ref().and_then(|b| b.water.as_ref()).and_then(|w| w.bed.clone());
     m.view.terrain = Some(t);
+    // A polygon block's outline simplified past a third of the finest mesh cell, or short of its
+    // smallest rings, to stay under 65 535 sides: said, with how far.
+    for said in outline.iter().flat_map(|(layer, o)| outline_simplified(layer, o)) {
+        s.notify(format!("Terrain: {said}"), false);
+    }
     if block_cut {
         s.notify(
             "Terrain's block was cut to the DEM's extent and is off with the switch to elevation tiles: give it an extent to keep it"
                 .to_string(),
             false,
         );
+    }
+    if let Some((n, layer, field)) = no_depth {
+        let (polygons, have) = if n == 1 { ("1 polygon".to_string(), "has") } else { (format!("{n} polygons"), "have") };
+        let shows = match t_bed.as_deref() {
+            Some(bed) => format!("shows water only where the bed '{bed}' has heights"),
+            None => "shows no water".to_string(),
+        };
+        s.notify(format!("Block: {polygons} of '{layer}' {have} no depth in '{field}', so a wall crossing them {shows}"), false);
     }
     // When the water is set, what its levels left out is said, with how many.
     if let Some(name) = water_layer {

@@ -1,17 +1,17 @@
 //! QGIS symbols (`<symbol type="fill|line|marker">`) as a RustGIS [`Symbol`], and a line's
 //! symbol layers as stacked [`LineStroke`]s. A symbol layer RustGIS has no match for is drawn
-//! as near as it can (a pattern fill as a tint of its colour, an SVG marker as a circle in its
-//! colour) or left out, and noted.
+//! as near as it can (a pattern fill as a tint of its colour, a marker whose image can't be used as
+//! a circle in its colour) or left out, and noted.
 
 use roxmltree::Node;
 
-use super::{Report, color, data_defined_on, has_effect, points, prop, props, signed_points};
+use super::{NoteKind, ReadImage, Report, SvgColours, color, data_defined_on, has_effect, points, prop, props, signed_points};
 use crate::Rgba;
 use crate::fills::{FillLayer, FillPattern, GradientPoint, GradientShape, Spread, Stop, Stops};
 use crate::symbol_by::SymbolBy;
 use crate::symbology::{
-    Dash, Glyph, LineCap, LineJoin, LineMark, LineMarkers, LineStroke, MAX_DASH_STEPS, MAX_STROKES, Marker, MarkerRotation, Placements,
-    Symbol,
+    Dash, Glyph, LineCap, LineJoin, LineMark, LineMarkers, LineStroke, MAX_DASH_STEPS, MAX_PICTURES, MAX_PICTURES_BYTES, MAX_STROKES,
+    Marker, MarkerRotation, Picture, Placements, Symbol,
 };
 
 /// A symbol layer's settings by name.
@@ -62,6 +62,9 @@ pub(super) fn turns_by_field(sym: Node) -> bool {
 /// they are in map units. `turned`: the layer's markers turn by a field, so a marker symbol that
 /// doesn't is drawn as a mark that keeps still.
 pub(super) fn read(sym: Node, reference: Option<f64>, turned: bool, layer: &str, report: &mut Report) -> Converted {
+    // Noted once for the symbol, whichever of its opacities (its own, an image layer's, a marker
+    // line's) is see-through.
+    let seen = report.noted(layer, NoteKind::Approximated, SEE_THROUGH_IMAGES);
     let alpha = sym.attribute("alpha").and_then(|a| a.trim().parse::<f32>().ok()).filter(|a| a.is_finite()).unwrap_or(1.0).clamp(0.0, 1.0);
     let fade = |c: Rgba| c.with_alpha((f32::from(c.a()) * alpha).round() as u8);
     let unit = sym.attribute("outputUnit");
@@ -131,6 +134,18 @@ pub(super) fn read(sym: Node, reference: Option<f64>, turned: bool, layer: &str,
         report.skipped(layer, "data-defined colours and outline widths of a marker drawn as marks");
         (by.fill, by.stroke, by.stroke_width) = (None, None, None);
     }
+    // A picture draws none of the symbol's colours, so one painted in its layer's whose colours or
+    // outline width an expression sets stays a circle, which takes them.
+    if (by.fill.is_some() || by.stroke.is_some() || by.stroke_width.is_some())
+        && matches!(out.symbol.marker, Marker::Picture(_))
+        && layers.iter().any(|(l, _)| painted(*l, report))
+    {
+        out.symbol.marker = Marker::Circle;
+        report.approximated(
+            layer,
+            "SVG markers whose colours the style sets, with colours or outline widths from a field or an expression, drawn as circles",
+        );
+    }
     // A line of stacked strokes draws each with its own colour and width.
     if sym.attribute("type") == Some("line") && out.stacked() && (by.stroke.is_some() || by.stroke_width.is_some()) {
         report.skipped(layer, "data-defined colours and widths of a line of several strokes");
@@ -155,6 +170,19 @@ pub(super) fn read(sym: Node, reference: Option<f64>, turned: bool, layer: &str,
     // (An expression's colour is drawn as it is: the symbol's opacity doesn't fade it.)
     if alpha < 1.0 && (by.fill.is_some() || by.stroke.is_some()) {
         report.approximated(layer, "data-defined colours of a see-through symbol, drawn opaque");
+    }
+    // An image marker is drawn at the layer's opacity alone.
+    let picture = |m: Marker| matches!(m, Marker::Picture(_));
+    let faded = alpha < 1.0
+        && (picture(out.symbol.marker)
+            || out.strokes.iter().any(|s| s.markers.is_some_and(|m| matches!(m.mark, LineMark::Marker(k) if picture(k)))));
+    let now = report.noted(layer, NoteKind::Approximated, SEE_THROUGH_IMAGES);
+    if now > seen + 1 {
+        for _ in seen + 1..now {
+            report.forget(layer, NoteKind::Approximated, SEE_THROUGH_IMAGES);
+        }
+    } else if now == seen && faded {
+        report.approximated(layer, SEE_THROUGH_IMAGES);
     }
     out.by = by;
     out.symbol.fill = fade(out.symbol.fill);
@@ -647,9 +675,13 @@ fn along(l: Node, p: &[(String, String)], hash: bool, reference: Option<f64>, la
         let stroke = if hash {
             hash_mark(class, &sp, p, base, reference, layer, report)
         } else {
-            marker_mark(class, &sp, base, reference, layer, report)
+            marker_mark(sub, &sp, base, reference, layer, report)
         };
         if let Some(mut st) = stroke {
+            // An image mark is drawn at the layer's opacity alone.
+            if alpha < 1.0 && st.markers.is_some_and(|m| matches!(m.mark, LineMark::Marker(Marker::Picture(_)))) {
+                report.approximated(layer, SEE_THROUGH_IMAGES);
+            }
             st.offset += across;
             st.level = pass;
             st.color = st.color.map(fade);
@@ -689,16 +721,17 @@ fn placements(p: &[(String, String)], layer: &str, report: &mut Report) -> Place
     at
 }
 
-/// A marker line's marker layer `class` (its settings `p`) as a stroke of markers at `base`'s
+/// A marker line's marker layer `l` (its settings `p`) as a stroke of markers at `base`'s
 /// places, or `None` for one RustGIS has no match for (noted).
 fn marker_mark(
-    class: &str,
+    l: Node,
     p: &[(String, String)],
     base: LineMarkers,
     reference: Option<f64>,
     layer: &str,
     report: &mut Report,
 ) -> Option<LineStroke> {
+    let class = l.attribute("class").unwrap_or_default();
     let shape = match class {
         "SimpleMarker" => {
             let name = prop(p, "name").unwrap_or("circle");
@@ -708,7 +741,8 @@ fn marker_mark(
             })
         }
         "FontMarker" => font_char(p, layer, report)?,
-        "SvgMarker" | "RasterMarker" | "EllipseMarker" | "FilledMarker" => {
+        "RasterMarker" | "SvgMarker" => marker_image(l, p, layer, report).map_or(Marker::Circle, |image| Marker::Picture(image.picture)),
+        "EllipseMarker" | "FilledMarker" => {
             report.approximated(layer, format!("{} markers, drawn as circles in their colour", marker_name(class)));
             Marker::Circle
         }
@@ -719,6 +753,9 @@ fn marker_mark(
     };
     if class == "FontMarker" && anchored(p) {
         report.approximated(layer, "font markers anchored off their centre, drawn centred");
+    }
+    if matches!(shape, Marker::Picture(_)) && anchored(p) {
+        report.approximated(layer, "image markers along lines anchored off their centre, drawn centred");
     }
     let fill = prop(p, "color").and_then(color).unwrap_or(Rgba::new(0, 0, 0, 0));
     let outline = if prop(p, "outline_style") == Some("no") { None } else { prop(p, "outline_color").and_then(color) };
@@ -795,6 +832,8 @@ fn marker(layers: &[(Node, Props)], reference: Option<f64>, still: bool, layer: 
         let fill = prop(p, "color").and_then(color);
         let outline = prop(p, "outline_color").and_then(color);
         let sz = size(p, "size", reference, layer, report).unwrap_or(2.0 * 96.0 / 25.4);
+        // Its height over its width: an image's own, else a shape's square.
+        let mut aspect = 1.0;
         let shape = match class {
             "SimpleMarker" => {
                 let name = prop(p, "name").unwrap_or("circle");
@@ -807,7 +846,14 @@ fn marker(layers: &[(Node, Props)], reference: Option<f64>, still: bool, layer: 
                 Some(m) => m,
                 None => continue,
             },
-            "SvgMarker" | "RasterMarker" | "EllipseMarker" | "FilledMarker" => {
+            "RasterMarker" | "SvgMarker" => match marker_image(*l, p, layer, report) {
+                Some(image) => {
+                    aspect = image.aspect;
+                    Marker::Picture(image.picture)
+                }
+                None => Marker::Circle,
+            },
+            "EllipseMarker" | "FilledMarker" => {
                 report.approximated(layer, format!("{} markers, drawn as circles in their colour", marker_name(class)));
                 Marker::Circle
             }
@@ -819,7 +865,7 @@ fn marker(layers: &[(Node, Props)], reference: Option<f64>, still: bool, layer: 
         let fill = fill.unwrap_or(Rgba::new(0, 0, 0, 0));
         let width = size(p, "outline_width", reference, layer, report).unwrap_or(0.0);
         let angle = prop(p, "angle").and_then(|a| a.trim().parse::<f32>().ok()).filter(|a| a.is_finite()).unwrap_or(0.0);
-        let (x, y) = point_offset(p, sz, reference, layer, report);
+        let (x, y) = point_offset(p, (sz, sz * aspect), reference, layer, report);
         let drawn_outline = outline.filter(|_| prop(p, "outline_style") != Some("no") && width > 0.0);
         marks.push(LineStroke {
             color: Some(fill),
@@ -856,11 +902,244 @@ fn marker(layers: &[(Node, Props)], reference: Option<f64>, still: bool, layer: 
     Converted { symbol, strokes, rotation: None, by: SymbolBy::default(), fills: Vec::new() }
 }
 
+/// Whether `path` starts from a root (`/…`, `\\…`) or names a drive (`C:\…`, or `C:x`, as `is_relative` counts
+/// it), not from the project's folder.
+fn rooted(path: &str) -> bool {
+    let b = path.as_bytes();
+    path.starts_with(['/', '\\']) || (b.first().is_some_and(u8::is_ascii_alphabetic) && b.get(1) == Some(&b':'))
+}
+
+/// Whether image path `file` names a network share (`\\host\share`, `//host/share`), which isn't
+/// opened: looking one up can sign in to the host, and a project may be opened on Windows, where
+/// `//` is one (as `paths::is_absolute_local` refuses it on every platform).
+fn network_share(file: &str) -> bool {
+    file.len() > 1 && file.chars().take(2).all(|c| c == '\\' || c == '/')
+}
+
+/// Reads the images of the raster image and SVG markers under `root` (a project or a style), each
+/// `imageFile` or SVG `name` once, an SVG with `param(…)` values once for each set of colours its
+/// layers give it (a file once for each spelling of its path from the folder: a
+/// leading `./` is dropped, so `./a.png` and `a.png` are one), into the report for
+/// [`marker_image`]: a `base64:` one as it is, a file's through `read` (relative to `dir`; a
+/// `file:` address is the file it names).
+/// One at a web address isn't fetched, nor one on a network share (`\\host\share`, `//host/share`,
+/// `file://host/share`), nor one kept inside a `.qgz`
+/// (`attachment:`); one relative to no folder (or to a drive's working folder) isn't looked
+/// for, and those past the pictures a run keeps ([`MAX_PICTURES`],
+/// [`MAX_PICTURES_BYTES`]) aren't read. An image is kept when read, before its symbol is: one
+/// in a part of the project the import then leaves out stays kept for the run, within those
+/// bounds.
+pub(super) fn read_images(root: Node, dir: &str, read: &mut ReadImage, report: &mut Report) {
+    let (mut bytes, mut reads) = (0, 0);
+    // A file's image by its path from the folder (`./a.png` and `a.png` are one).
+    let mut files = std::collections::HashMap::<(String, Paint), Result<MarkerImage, String>>::new();
+    let layers = root.descendants().filter(|n| n.has_tag_name("layer") && n.attribute("enabled") != Some("0"));
+    for (l, key) in layers.filter_map(|l| Some((l, image_file_key(l.attribute("class")?)?))) {
+        let p = props(l);
+        let Some(file) = prop(&p, key).map(str::trim).filter(|f| !f.is_empty()) else { continue };
+        let colours = (l.attribute("class") == Some("SvgMarker")).then(|| svg_colours(l));
+        let paints = Paint::of(colours.as_ref());
+        if paints.iter().any(|&paint| report.images.contains_key(&(file.to_string(), paint))) {
+            continue;
+        }
+        // A `file:` address is the file it names, decoded as a tile archive's address is; one with
+        // a host is a network share.
+        let address = file.starts_with("file:");
+        let (path, share) = if address {
+            match super::source::file_address_path(file) {
+                Some(path) => (path, false),
+                None => (file.to_string(), true),
+            }
+        } else {
+            (file.to_string(), false)
+        };
+        let source = if file.starts_with("base64:") {
+            Ok(None)
+        } else if file.starts_with("attachment:") {
+            Err("whose image is kept inside the .qgz project, which RustGIS doesn't read it from")
+        } else if path.contains("://") && (!address || file.trim_start_matches("file:").trim_start_matches('/').contains("://")) {
+            Err("whose image is at a web address, which RustGIS doesn't fetch")
+        } else if share || network_share(&path) {
+            // Looking a share up can sign in to the host the file names, which a style or
+            // project chose (as an archive on one isn't opened either).
+            Err("whose image is on a network share, which RustGIS doesn't open")
+        } else if address && !rooted(&path) && path.contains("://") {
+            // `%3A%2F%2F` in a name is a name, but `absolute` would leave one from the project's folder to
+            // the working folder.
+            Err("whose image is a relative file name with `://` in it, which RustGIS doesn't read")
+        } else if super::is_drive_relative(&path) {
+            Err("whose image file is relative to a drive's working folder, which no project folder tells")
+        } else if super::is_relative(&path) && dir.is_empty() {
+            Err("whose image file is relative to a folder the import wasn't given")
+        } else {
+            let joined = super::source::absolute(&path, dir);
+            // `.//host/share` from a project at a drive's root (`/`) is `//host/share` once joined; a project
+            // that is itself on a share reads its own images.
+            if network_share(&joined) && !network_share(dir) {
+                Err("whose image is on a network share, which RustGIS doesn't open")
+            } else {
+                Ok(Some(joined))
+            }
+        };
+        if let Ok(Some(path)) = &source
+            && let Some((paint, got)) = paints.iter().find_map(|&paint| Some((paint, files.get(&(path.clone(), paint))?)))
+        {
+            report.images.insert((file.to_string(), paint), got.clone());
+            continue;
+        }
+        if source.is_ok() && (reads >= MAX_PICTURES || bytes >= MAX_PICTURES_BYTES) {
+            continue;
+        }
+        let got = match &source {
+            Ok(Some(path)) => read(path, colours.as_ref()),
+            Ok(None) => read(file, colours.as_ref()),
+            Err(why) => Err((*why, false)),
+        };
+        reads += usize::from(source.is_ok());
+        // An image no colour was set in, and why one isn't drawn unless its colours are why, hold
+        // whatever the colours.
+        let (Ok((_, _, own)) | Err((_, own))) = &got;
+        let paint = if *own { paints[0] } else { paints[1] };
+        let kept = got.map_err(|(why, _)| why.to_string()).and_then(|(b64, aspect, _)| {
+            // Past what a run keeps, it isn't (`Picture::new` gives the default then).
+            let picture = Picture::new(&b64);
+            if picture.is_default() || !(aspect.is_finite() && aspect > 0.0) {
+                return Err("past the images RustGIS keeps".to_string());
+            }
+            bytes += b64.len();
+            Ok(MarkerImage { picture, aspect })
+        });
+        if let Ok(Some(path)) = source {
+            files.insert((path, paint), kept.clone());
+        }
+        report.images.insert((file.to_string(), paint), kept);
+    }
+}
+
+/// The note for image markers drawn opaque where QGIS draws them see-through: once per symbol
+/// ([`read`]).
+const SEE_THROUGH_IMAGES: &str = "see-through image markers, drawn opaque";
+
+/// A marker's image as read for the import.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct MarkerImage {
+    picture: Picture,
+    /// Its height over its width.
+    aspect: f32,
+}
+
+/// Which reading of a file a [`MarkerImage`] is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) enum Paint {
+    /// A raster image marker's: the file as it is.
+    Raster,
+    /// An SVG marker's, for any colours: one with no `param(…)` value, or one not drawn.
+    AnyColours,
+    /// An SVG marker's with these colours set in it ([`SvgColours`], its lengths by their bits).
+    In(Rgba, Rgba, u32, u32),
+}
+
+impl Paint {
+    /// The readings a layer giving `colours` (none: a raster image marker) can show: its own
+    /// colours' first, then the one for any.
+    fn of(colours: Option<&SvgColours>) -> [Paint; 2] {
+        match colours {
+            Some(c) => [Paint::In(c.fill, c.outline, c.outline_width.to_bits(), c.size.to_bits()), Paint::AnyColours],
+            None => [Paint::Raster, Paint::Raster],
+        }
+    }
+}
+
+/// What SVG marker layer `l` sets in its SVG's `param(…)` values. Read from the layer itself, so
+/// the image read for it and the symbol showing it find the same colours.
+fn svg_colours(l: Node) -> SvgColours {
+    let p = settings(l, l.parent().and_then(|symbol| symbol.attribute("outputUnit")));
+    let reference = l.ancestors().find(|n| n.has_tag_name("renderer-v2")).and_then(super::renderer::reference_scale);
+    // The symbol's reader reads these sizes too, and notes what their units can't say.
+    let mut unsaid = Report::default();
+    let mut length = |k: &str| size(&p, k, reference, "", &mut unsaid);
+    let colour = |k: &str| prop(&p, k).and_then(color).unwrap_or(Rgba::new(0, 0, 0, 0));
+    SvgColours {
+        fill: colour("color"),
+        outline: colour("outline_color"),
+        outline_width: length("outline_width").unwrap_or(0.0),
+        size: length("size").unwrap_or(2.0 * 96.0 / 25.4),
+    }
+}
+
+/// Whether layer `l` is an SVG marker whose image has its colours set in it.
+fn painted(l: Node, report: &Report) -> bool {
+    if l.attribute("class") != Some("SvgMarker") {
+        return false;
+    }
+    let file = prop(&props(l), "name").map(str::trim).unwrap_or_default().to_string();
+    report.images.contains_key(&(file, Paint::of(Some(&svg_colours(l)))[0]))
+}
+
+/// The setting naming a marker layer `class`'s image file; none for one that shows no file.
+fn image_file_key(class: &str) -> Option<&'static str> {
+    match class {
+        "RasterMarker" => Some("imageFile"),
+        "SvgMarker" => Some("name"),
+        _ => None,
+    }
+}
+
+/// The image of a raster image or SVG marker layer `l` (its settings `p`; read before the symbols:
+/// [`read_images`]), or `None` for one drawn as a circle (noted).
+fn marker_image(l: Node, p: &[(String, String)], layer: &str, report: &mut Report) -> Option<MarkerImage> {
+    let class = l.attribute("class").unwrap_or_default();
+    let file = image_file_key(class).and_then(|key| prop(p, key)).map(str::trim).unwrap_or_default();
+    let svg = class == "SvgMarker";
+    let kind = if svg { "SVG markers" } else { "raster image markers" };
+    let colours = svg.then(|| svg_colours(l));
+    let read = Paint::of(colours.as_ref()).iter().find_map(|&paint| report.images.get(&(file.to_string(), paint)));
+    let why = match read {
+        // QGIS's image path as a field or an expression (`name`) has nothing in its setting to read.
+        _ if file.is_empty() && name_from_expression(l) => {
+            "whose image comes from a field or an expression, which RustGIS doesn't evaluate".to_string()
+        }
+        _ if file.is_empty() => "with no image".to_string(),
+        Some(Ok(image)) => {
+            let image = *image;
+            // QGIS's `fixedAspectRatio`: 0 keeps the image's own.
+            let ratio = prop(p, "fixedAspectRatio").and_then(|r| r.trim().parse::<f32>().ok()).filter(|r| r.is_finite() && *r > 0.0);
+            if ratio.is_some_and(|r| (r - image.aspect).abs() > 1e-3 * image.aspect) {
+                report.approximated(layer, "image markers of a fixed aspect ratio, drawn in their image's own");
+            }
+            if prop(p, "alpha").and_then(|a| a.trim().parse::<f32>().ok()).is_some_and(|a| a < 1.0) {
+                report.approximated(layer, SEE_THROUGH_IMAGES);
+            }
+            // QGIS's own values for `param(name)`s of a style's choosing.
+            let own = |n: Node| n.attribute("name") == Some("parameters") && n.children().any(|c| c.is_element());
+            if svg && l.descendants().any(own) {
+                report.approximated(layer, "SVG markers with parameters of their own, drawn without them");
+            }
+            return Some(image);
+        }
+        // QGIS names its own library's SVGs relative to that library, which RustGIS doesn't bring; a
+        // file missing beside the project or style looks the same, so the note covers both.
+        Some(Err(why)) if svg && why == super::IMAGE_UNOPENED && !file.starts_with("file:") && super::is_relative(file) => {
+            "whose file isn't beside the project or style (or is one of QGIS's own SVG library, which RustGIS doesn't include)".to_string()
+        }
+        Some(Err(why)) => why.clone(),
+        None => "past the images an import reads".to_string(),
+    };
+    report.approximated(layer, format!("{kind} {why}, drawn as circles"));
+    None
+}
+
 /// A point marker layer's offset (`offset`, "x,y" in its unit: right and down) in points, its
-/// anchor point added: anchored at its left or top edge, a marker of size `size` sits half its
-/// size right of or below the point, as QGIS draws it. A font marker's baseline anchor is drawn
-/// centred (noted).
-fn point_offset(p: &[(String, String)], size: f32, reference: Option<f64>, layer: &str, report: &mut Report) -> (f32, f32) {
+/// anchor point added: anchored at its left or top edge, a marker `width` wide and `height` tall
+/// sits half its width right of or half its height below the point, as QGIS draws it. A font
+/// marker's baseline anchor is drawn centred (noted).
+fn point_offset(
+    p: &[(String, String)],
+    (width, height): (f32, f32),
+    reference: Option<f64>,
+    layer: &str,
+    report: &mut Report,
+) -> (f32, f32) {
     let parse = |v: &str| v.trim().parse::<f64>().ok().filter(|v| v.is_finite()).unwrap_or(0.0);
     let (x, y) = prop(p, "offset").and_then(|o| o.split_once(',')).map_or((0.0, 0.0), |(x, y)| (parse(x), parse(y)));
     let unit = prop(p, "offset_unit").or(prop(p, SYMBOL_UNIT));
@@ -869,19 +1148,23 @@ fn point_offset(p: &[(String, String)], size: f32, reference: Option<f64>, layer
     } else {
         (signed_points(x, unit, reference, layer, report), signed_points(y, unit, reference, layer, report))
     };
-    let half = size / 2.0;
     match prop(p, "horizontal_anchor_point").map(str::trim) {
-        Some("0") => x += half,
-        Some("2") => x -= half,
+        Some("0") => x += width / 2.0,
+        Some("2") => x -= width / 2.0,
         _ => {}
     }
     match prop(p, "vertical_anchor_point").map(str::trim) {
-        Some("0") => y += half,
-        Some("2") => y -= half,
+        Some("0") => y += height / 2.0,
+        Some("2") => y -= height / 2.0,
         Some("3") => report.approximated(layer, "markers anchored at their baseline, drawn centred"),
         _ => {}
     }
     (x, y)
+}
+
+/// Whether `node`'s image path (`name`) is set by a field or an expression.
+fn name_from_expression(node: Node) -> bool {
+    active_properties(node).iter().any(|(name, _)| *name == "name")
 }
 
 /// The data-defined properties switched on in `node`'s own `data_defined_properties`, by name.
@@ -1061,8 +1344,6 @@ fn pattern_name(class: &str) -> &'static str {
 
 fn marker_name(class: &str) -> &'static str {
     match class {
-        "SvgMarker" => "SVG",
-        "RasterMarker" => "raster image",
         "EllipseMarker" => "ellipse",
         _ => "filled",
     }

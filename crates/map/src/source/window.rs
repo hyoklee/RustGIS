@@ -1,5 +1,6 @@
 //! A view is decoded and projected on the source worker. The UI installs Arc-backed caches.
 use rustgis_data::query::Expr;
+use rustgis_data::raster::Crs;
 use rustgis_data::source::{Batch, FeatureSource, Request, memory};
 use rustgis_data::{DataError, Dataset, Field, Geometry, Result};
 use rustgis_geom::Extent;
@@ -9,6 +10,9 @@ use std::sync::Arc;
 pub(crate) struct Cache {
     pub areas: super::AmbiguousAreas,
     pub projected: Arc<Vec<Option<Geometry>>>,
+    /// Whether the rows are drawn as they are (on a map in the source's own system), with no
+    /// projected copy (`projected` empty, [`crate::Layer::projected_in`]).
+    pub own: bool,
     pub extents: Arc<Vec<Extent>>,
     pub vertices: usize,
     pub key: String,
@@ -17,12 +21,32 @@ pub(crate) struct Cache {
     pub projected_bytes: usize,
     /// The read kept the definition query's matches (its `matched` counts them).
     pub filtered: bool,
+    /// The system its rows are given in, the source's own ([`FeatureSource::coord_crs`]).
+    pub crs: Crs,
 }
 
-fn base_bytes(batch: &Batch, projected: &Vec<Option<Geometry>>) -> usize {
+fn base_bytes(batch: &Batch, projected: &Drawn) -> usize {
     memory::features_bytes(&batch.features)
-        .saturating_add(crate::lod::cache_bytes(projected))
-        .saturating_add(projected.len().saturating_mul(std::mem::size_of::<Extent>()))
+        .saturating_add(projected.as_ref().map_or(0, crate::lod::cache_bytes))
+        .saturating_add(batch.features.len().saturating_mul(std::mem::size_of::<Extent>()))
+}
+
+/// A window's rows as drawn ([`projected_rows`]): `None` when drawn as they are, with no copy.
+type Drawn = Option<Vec<Option<Geometry>>>;
+
+/// The extents, the vertices thinning can drop, and the bytes of a window's rows as drawn.
+fn drawn_stats(features: &[rustgis_data::Feature], projected: &Drawn) -> (Arc<Vec<Extent>>, usize, usize) {
+    // One walk over the rows as drawn, with no list of them beside the window.
+    let mut vertices = 0;
+    let mut extent = |g: Option<&Geometry>| {
+        vertices += g.map_or(0, crate::lod::thinnable);
+        g.map_or(Extent::EMPTY, Geometry::extent)
+    };
+    let extents = Arc::new(match projected {
+        Some(p) => p.iter().map(|g| extent(g.as_ref())).collect(),
+        None => features.iter().map(|f| extent(geometry(f))).collect(),
+    });
+    (extents, vertices, projected.as_ref().map_or(0, crate::lod::cache_bytes))
 }
 
 fn retain_evenly<T>(items: &mut Vec<T>, kept: usize) {
@@ -64,7 +88,11 @@ pub(super) fn read_mode(
     query: Option<&Query>,
 ) -> Result<(Batch, Cache)> {
     let read = |source: &dyn FeatureSource| -> Result<(Batch, Cache)> {
-        if full { Ok(whole(source.read(req)?, projection)) } else { read_with_fields(source, req, bytes, projection, estimate, fields) }
+        if full {
+            Ok(whole(source.read(req)?, projection, source.coord_crs()))
+        } else {
+            read_with_fields(source, req, bytes, projection, estimate, fields)
+        }
     };
     // A query that doesn't parse draws every feature, so the view is read as without one.
     let Some(query) = query else { return read(source) };
@@ -74,14 +102,15 @@ pub(super) fn read_mode(
     // Half the budget holds them; their projection and display levels take the rest.
     let first = read(source)?;
     if full {
-        check_areas(&expr, &first.0.features, &source.info().name, first.0.complete)?;
+        check_areas(&expr, &scratch, &first.0.features, &source.info().name, first.0.complete)?;
     }
     if first.0.complete || !source.visits_chunks() || numbers_rows(&expr) {
         return Ok(first);
     }
     drop(first);
     let (batch, areas) = read_filtered(source, req, if full { usize::MAX } else { bytes / 2 }, scratch, &expr, full, &query.env)?;
-    let (batch, mut cache) = if full { whole(batch, projection) } else { fit(batch, bytes, projection, fields)? };
+    let crs = source.coord_crs();
+    let (batch, mut cache) = if full { whole(batch, projection, crs) } else { fit(batch, bytes, projection, fields, crs)? };
     cache.filtered = true;
     if rustgis_data::query::uses_area(&expr) {
         cache.areas = areas;
@@ -104,7 +133,9 @@ pub(super) fn walked(source: &dyn FeatureSource, query: &Query) -> Option<(Datas
 /// validation before a geometry measurement expression is evaluated by the layer.
 fn parsed_query(source: &dyn FeatureSource, query: &Query) -> Option<(Dataset, Expr)> {
     let info = source.info();
-    let scratch = Dataset::new(info.name.clone(), info.geometry_type, query.fields.clone());
+    let mut scratch = Dataset::new(info.name.clone(), info.geometry_type, query.fields.clone());
+    // Its chunks come in the source's own system, which `$area` and `$length` measure from.
+    scratch.held_in = source.coord_crs();
     let expr = rustgis_data::query::parse(&query.text, &scratch).ok()?;
     Some((scratch, expr))
 }
@@ -150,7 +181,7 @@ fn read_filtered(
         scratch.features = chunk.into();
         if strict
             && measures_area
-            && let Some(message) = rustgis_data::ambiguous_area_message(scratch.features.iter().filter_map(|f| f.geometry.as_ref()))
+            && let Some(message) = scratch.ambiguous_area_message(scratch.features.iter().filter_map(|f| f.geometry.as_ref()))
         {
             return Err(DataError::Format(format!(
                 "Definition query: {}: {message}; count covers this decoded chunk of {} feature(s)",
@@ -159,7 +190,7 @@ fn read_filtered(
             )));
         }
         if measures_area && !strict {
-            areas.include(super::AmbiguousAreas::from_features(&scratch.features));
+            areas.include(super::AmbiguousAreas::from_features_in(&scratch.features, scratch.held_in));
         }
         let keep: Vec<bool> = (0..scratch.features.len()).map(|r| rustgis_data::query::matches(expr, &scratch, r, env)).collect();
         for (feature, _) in std::mem::take(&mut scratch.features).into_iter().zip(keep).filter(|(_, k)| *k) {
@@ -192,15 +223,18 @@ fn read_filtered(
             rounded_dates: summary.rounded_dates,
             null_text: summary.null_text,
             notes: summary.notes,
+            not_utf8: summary.not_utf8,
         },
         areas,
     ))
 }
 
 /// An expression parsed against source metadata still needs validation against decoded geometry.
-fn check_areas(expr: &Expr, features: &[rustgis_data::Feature], name: &str, complete: bool) -> Result<()> {
+/// `held`, the query's scratch dataset, holds its coordinates as the source gives them, so the
+/// features' places are read in longitude/latitude from that system.
+fn check_areas(expr: &Expr, held: &Dataset, features: &[rustgis_data::Feature], name: &str, complete: bool) -> Result<()> {
     if rustgis_data::query::uses_area(expr)
-        && let Some(message) = rustgis_data::ambiguous_area_message(features.iter().filter_map(|f| f.geometry.as_ref()))
+        && let Some(message) = held.ambiguous_area_message(features.iter().filter_map(|f| f.geometry.as_ref()))
     {
         let scope = if complete { String::new() } else { format!("; count covers the {} feature(s) read for this view", features.len()) };
         return Err(DataError::Format(format!("Definition query: {name}: {message}{scope}")));
@@ -209,21 +243,45 @@ fn check_areas(expr: &Expr, features: &[rustgis_data::Feature], name: &str, comp
 }
 
 /// A whole read's cache: every feature projected, without a byte budget.
-fn whole(batch: Batch, projection: &crate::Projection) -> (Batch, Cache) {
+fn whole(batch: Batch, projection: &crate::Projection, crs: Crs) -> (Batch, Cache) {
     let flat = crate::projection::Flat::of(projection);
-    let projected: Vec<_> = batch.features.iter().map(|f| f.geometry.as_ref().map(|g| flat.project(g))).collect();
+    let projected = projected_rows(&flat, crs, &batch.features);
+    let (extents, vertices, projected_bytes) = drawn_stats(&batch.features, &projected);
     let cache = Cache {
-        areas: super::AmbiguousAreas::from_features(&batch.features),
-        extents: Arc::new(projected.iter().map(|g| g.as_ref().map_or(Extent::EMPTY, Geometry::extent)).collect()),
-        vertices: projected.iter().flatten().map(crate::lod::thinnable).sum(),
+        areas: super::AmbiguousAreas::from_features_in(&batch.features, crs),
+        extents,
+        vertices,
         mean_bytes: 0,
         feature_bytes: memory::features_bytes(&batch.features),
-        projected_bytes: crate::lod::cache_bytes(&projected),
-        projected: Arc::new(projected),
+        projected_bytes,
+        own: projected.is_none(),
+        projected: Arc::new(projected.unwrap_or_default()),
         key: projection.code(),
         filtered: false,
+        crs,
     };
     (batch, cache)
+}
+
+/// Each feature's geometry, given in `crs` (the source's own system), in the map's coordinates on
+/// `flat`, as the map draws a layer held there ([`crate::projection::Flat::held`]): none when the
+/// system can't be converted, as the map draws none of such a layer.
+/// A window's rows as `flat` draws them: `None` on a map in the system they are given in, which
+/// draws them as they are, with no copy (#2032 C2f).
+fn projected_rows(flat: &crate::projection::Flat, crs: Crs, features: &[rustgis_data::Feature]) -> Drawn {
+    if crs == Crs::LonLat {
+        return Some(features.iter().map(|f| geometry(f).map(|g| flat.project(g))).collect());
+    }
+    match flat.held(crs) {
+        Ok(held) if held.is_identity() => None,
+        Ok(held) => Some(features.iter().map(|f| geometry(f).map(|g| held.geometry(g).0)).collect()),
+        Err(_) => Some(features.iter().map(|_| None).collect()),
+    }
+}
+
+/// A window row's geometry.
+fn geometry(f: &rustgis_data::Feature) -> Option<&Geometry> {
+    f.geometry.as_ref()
 }
 
 #[cfg(test)]
@@ -248,6 +306,7 @@ fn read_with_fields(
     fields: Option<usize>,
 ) -> Result<(Batch, Cache)> {
     let flat = crate::projection::Flat::of(projection);
+    let crs = source.coord_crs();
     let base_budget = bytes.saturating_mul(3) / 4;
     let count_for = |cost: usize| req.limit.min(base_budget.saturating_mul(9) / 10 / cost.max(1)).max(usize::from(req.limit > 0));
     let mut request = Request { limit: if estimate == 0 { req.limit.min(64) } else { count_for(estimate) }, ..*req };
@@ -255,7 +314,7 @@ fn read_with_fields(
     // Trusted row sizes avoid a second probe, but never exempt a newly oversized row.
     refuse_oversized(&batch, bytes)?;
     pad(&mut batch, bytes, fields)?;
-    let project = |batch: &Batch| batch.features.iter().map(|f| f.geometry.as_ref().map(|g| flat.project(g))).collect::<Vec<_>>();
+    let project = |batch: &Batch| projected_rows(&flat, crs, &batch.features);
     let mut projected = project(&batch);
     // The first small uniform sample measures real geometry and trimmed attributes rather
     // than padded DBF widths. Later windows reuse the measured bytes per row, avoiding a
@@ -278,16 +337,16 @@ fn read_with_fields(
             projected = project(&batch);
         }
     }
-    trim(batch, projected, bytes, projection)
+    trim(batch, projected, bytes, projection, crs)
 }
 
 /// A view read some other way (a filtered walk) fitted to the view's `bytes` as a read is.
-fn fit(mut batch: Batch, bytes: usize, projection: &crate::Projection, fields: Option<usize>) -> Result<(Batch, Cache)> {
+fn fit(mut batch: Batch, bytes: usize, projection: &crate::Projection, fields: Option<usize>, crs: Crs) -> Result<(Batch, Cache)> {
     refuse_oversized(&batch, bytes)?;
     pad(&mut batch, bytes, fields)?;
     let flat = crate::projection::Flat::of(projection);
-    let projected = batch.features.iter().map(|f| f.geometry.as_ref().map(|g| flat.project(g))).collect();
-    trim(batch, projected, bytes, projection)
+    let projected = projected_rows(&flat, crs, &batch.features);
+    trim(batch, projected, bytes, projection, crs)
 }
 
 /// Refuses a read holding a feature larger than the whole view budget.
@@ -323,7 +382,7 @@ fn pad(batch: &mut Batch, bytes: usize, fields: Option<usize>) -> Result<()> {
 
 /// Thins the rows and their projection evenly until they fit three quarters of `bytes`, and
 /// builds the window's cache.
-fn trim(mut batch: Batch, mut projected: Vec<Option<Geometry>>, bytes: usize, projection: &crate::Projection) -> Result<(Batch, Cache)> {
+fn trim(mut batch: Batch, mut projected: Drawn, bytes: usize, projection: &crate::Projection, crs: Crs) -> Result<(Batch, Cache)> {
     let base_budget = bytes.saturating_mul(3) / 4;
     // Keep room for display levels. Actual allocation accounting also handles projections
     // that split at a world seam and create more parts than the original geometry.
@@ -342,20 +401,21 @@ fn trim(mut batch: Batch, mut projected: Vec<Option<Geometry>>, bytes: usize, pr
         let kept = batch.features.len().saturating_mul(base_budget) / used.max(1);
         let kept = kept.max(1).min(batch.features.len() - 1);
         retain_evenly(&mut batch.features, kept);
-        retain_evenly(&mut projected, kept);
+        if let Some(p) = &mut projected {
+            retain_evenly(p, kept);
+        }
         batch.complete = false;
     }
-    let extents = Arc::new(projected.iter().map(|g| g.as_ref().map_or(Extent::EMPTY, Geometry::extent)).collect());
-    let vertices = projected.iter().flatten().map(crate::lod::thinnable).sum();
+    let (extents, vertices, projected_bytes) = drawn_stats(&batch.features, &projected);
     let mean_bytes = base_bytes(&batch, &projected).div_ceil(batch.features.len().max(1));
     let feature_bytes = memory::features_bytes(&batch.features);
-    let projected_bytes = crate::lod::cache_bytes(&projected);
-    let areas = super::AmbiguousAreas::from_features(&batch.features);
+    let areas = super::AmbiguousAreas::from_features_in(&batch.features, crs);
     Ok((
         batch,
         Cache {
             areas,
-            projected: Arc::new(projected),
+            own: projected.is_none(),
+            projected: Arc::new(projected.unwrap_or_default()),
             extents,
             vertices,
             key: projection.code(),
@@ -363,6 +423,7 @@ fn trim(mut batch: Batch, mut projected: Vec<Option<Geometry>>, bytes: usize, pr
             feature_bytes,
             projected_bytes,
             filtered: false,
+            crs,
         },
     ))
 }
@@ -390,7 +451,8 @@ mod tests {
         let scratch = Dataset::new("Polar", GeometryType::Polygon, vec![]);
         let expr = rustgis_data::query::parse(&query.text, &scratch).unwrap();
         let error =
-            read_filtered(source.as_ref(), &Request { extent: None, limit: 1 }, usize::MAX, scratch, &expr, true, &query.env).unwrap_err();
+            read_filtered(source.as_ref(), &Request { extent: None, limit: 1, own: None }, usize::MAX, scratch, &expr, true, &query.env)
+                .unwrap_err();
         assert!(error.to_string().contains("Polar") && error.to_string().contains("2 ring(s) in 2 feature(s)"), "{error}");
         // Text mentioning $area is ordinary text, not a request to measure the geometry.
         let text = Query { text: "'$area' = '$area'".into(), fields: vec![], env: Default::default() };
@@ -444,6 +506,38 @@ mod tests {
         assert_eq!(source.read(&Request::all()).unwrap().features.len(), 600);
     }
 
+    /// A source in the system its map is drawn in gives a window drawn as its rows are: no copy
+    /// is made or counted against the budget, so more rows fit; one in another system gets a
+    /// converted copy (#2032 C2f).
+    #[test]
+    fn a_window_on_a_map_in_its_sources_system_makes_no_copy() {
+        struct InUtm(Box<dyn FeatureSource>);
+        impl FeatureSource for InUtm {
+            fn info(&self) -> &rustgis_data::source::SourceInfo {
+                self.0.info()
+            }
+            fn read(&self, req: &Request) -> Result<Batch> {
+                self.0.read(req)
+            }
+            fn coord_crs(&self) -> Crs {
+                Crs::Epsg(32632)
+            }
+        }
+        let source = InUtm(source());
+        let budget = 128 * 1024;
+        let own = crate::Projection::Custom("EPSG:32632".into());
+        let (batch, cache) = read(&source, &Request::all(), budget, &own, 0).unwrap();
+        assert!(cache.own && cache.projected.is_empty() && cache.projected_bytes == 0);
+        assert_eq!(cache.extents.len(), batch.features.len());
+        for (row, e) in batch.features.iter().zip(cache.extents.iter()) {
+            assert_eq!(*e, row.geometry.as_ref().unwrap().extent());
+        }
+        let other = crate::Projection::Custom("EPSG:25832".into());
+        let (copied, cache) = read(&source, &Request::all(), budget, &other, 0).unwrap();
+        assert!(!cache.own && cache.projected.len() == copied.features.len());
+        assert!(batch.features.len() > copied.features.len(), "{} vs {}", batch.features.len(), copied.features.len());
+    }
+
     #[test]
     fn installed_windows_share_the_map_budget_and_reuse_prepared_geometry() {
         let mut map = crate::Map::new("budget");
@@ -487,7 +581,7 @@ mod tests {
         let source = source();
         let projection = crate::Projection::WebMercator;
         for estimate in [0, 100] {
-            let request = Request { extent: None, limit: 0 };
+            let request = Request { extent: None, limit: 0, own: None };
             let (batch, cache) = read(source.as_ref(), &request, 4096, &projection, estimate).unwrap();
             assert!(batch.features.is_empty());
             assert!(cache.projected.is_empty());
@@ -506,7 +600,7 @@ mod tests {
         let (batch, cache) =
             read_with_fields(source.as_ref(), &Request::all(), bytes, &crate::Projection::WebMercator, 0, Some(200)).unwrap();
         assert!(batch.features.iter().all(|f| f.attrs.len() == 200));
-        assert!(base_bytes(&batch, &cache.projected) <= bytes * 3 / 4);
+        assert!(base_bytes(&batch, &(!cache.own).then(|| cache.projected.to_vec())) <= bytes * 3 / 4);
         assert!(!batch.complete);
         assert!(read_with_fields(source.as_ref(), &Request::all(), bytes, &crate::Projection::WebMercator, 0, Some(usize::MAX)).is_err());
     }
@@ -633,20 +727,20 @@ mod tests {
         let (batch, cache) = read(&source, &Request::all(), 128 * 1024, &crate::Projection::WebMercator, 0).unwrap();
         assert!(!batch.features.is_empty());
         assert_eq!(batch.features.len(), cache.projected.len());
-        assert!(base_bytes(&batch, &cache.projected) <= 96 * 1024);
+        assert!(base_bytes(&batch, &(!cache.own).then(|| cache.projected.to_vec())) <= 96 * 1024);
         assert_eq!(source.read(&Request::all()).unwrap().features.len(), 600);
     }
     #[test]
     fn one_feature_can_use_the_optional_display_reservation() {
         let source = source();
-        let req = Request { extent: None, limit: 1 };
+        let req = Request { extent: None, limit: 1, own: None };
         let projection = crate::Projection::WebMercator;
         let (mut full, cache) = read_mode(source.as_ref(), &req, 1, &projection, 0, true, None, None).unwrap();
         full.features.shrink_to_fit();
-        let budget = base_bytes(&full, &cache.projected);
+        let budget = base_bytes(&full, &(!cache.own).then(|| cache.projected.to_vec()));
         let (batch, cache) = read(source.as_ref(), &req, budget, &projection, 0).unwrap();
         assert_eq!(batch.features, full.features);
-        assert!(base_bytes(&batch, &cache.projected) <= budget);
+        assert!(base_bytes(&batch, &(!cache.own).then(|| cache.projected.to_vec())) <= budget);
     }
     #[test]
     fn measured_rows_read_once_and_still_reject_newly_oversized_features() {

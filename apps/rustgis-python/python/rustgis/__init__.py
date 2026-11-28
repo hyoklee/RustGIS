@@ -27,9 +27,140 @@ from ._rustgis import Engine as _Engine
 from ._rustgis import RustGISError, __version__
 from ._rustgis import load_plugins as _load_plugins
 
-__all__ = ["Layer", "Map", "RustGISError", "Session", "__version__", "load_plugins"]
+__all__ = [
+    "ApproximatedWarning",
+    "AssumedWarning",
+    "ChangedWarning",
+    "DataLossWarning",
+    "DroppedWarning",
+    "Layer",
+    "Map",
+    "RustGISError",
+    "Session",
+    "__version__",
+    "load_plugins",
+]
 
 PathLike = Union[str, "os.PathLike[str]"]
+
+
+# The guide's page of loss codes (rustgis_data::loss::GUIDE), an entry for each code.
+_LOSS_GUIDE = "https://rustgis.app/user-guide/loss-codes/"
+
+
+class DataLossWarning(UserWarning):
+    """A command lost data: it dropped, changed, approximated or assumed something.
+
+    Raised through :mod:`warnings` for each notice that carries a loss code, so
+    ``warnings.filterwarnings("error", category=rustgis.DataLossWarning)`` turns a loss into
+    an exception. The notice also stays in :meth:`Session.notices`.
+
+    Attributes:
+        code: The loss code, such as ``"dropped.ring"``: never translated, renamed or reused.
+            The guide has an entry for each code, with what to do about it (``url``).
+        kind: The code's kind: ``"dropped"``, ``"changed"``, ``"approximated"`` or ``"assumed"``.
+        url: The code's entry in the guide: what it means and what to do about it.
+    """
+
+    def __init__(self, message: str, code: str) -> None:
+        """Keeps the notice's text as the message, and its code.
+
+        Args:
+            message: The notice's text.
+            code: The loss code.
+        """
+        super().__init__(message)
+        self.code = code
+        self.kind = code.split(".", 1)[0]
+        self.url = _LOSS_GUIDE + "#" + code
+
+    def __reduce__(self) -> Tuple[Any, ...]:
+        """Pickles with the code and what was added to it (notes), so a warning turned into an
+        error crosses a process boundary, as in a process pool.
+
+        Returns:
+            The class, its arguments and its state.
+        """
+        return (type(self), (self.args[0], self.code), self.__dict__)
+
+
+class DroppedWarning(DataLossWarning):
+    """Something in the input isn't in the result (``dropped.*`` codes)."""
+
+
+class ChangedWarning(DataLossWarning):
+    """A value is in the result but different (``changed.*`` codes)."""
+
+
+class ApproximatedWarning(DataLossWarning):
+    """The result stands in for something it couldn't represent exactly (``approximated.*``)."""
+
+
+class AssumedWarning(DataLossWarning):
+    """The data didn't say, so RustGIS picked (``assumed.*`` codes)."""
+
+
+_LOSS_WARNINGS = {
+    "dropped": DroppedWarning,
+    "changed": ChangedWarning,
+    "approximated": ApproximatedWarning,
+    "assumed": AssumedWarning,
+}
+
+# Warnings point at the caller's line, not at this package's.
+_PACKAGE = (os.path.join(os.path.dirname(__file__), ""),)
+
+
+def _warn_losses(engine: _Engine, failure: Optional[BaseException] = None) -> None:
+    """Raises each loss this thread's calls reported since the last call as a
+    :class:`DataLossWarning`.
+
+    Every loss is warned of, even after a filter turns one into an error: that first one is
+    raised once all are, and the later ones promoted too are added to it as notes. After a
+    failed call (``failure``), each promoted warning is added to that exception as a note
+    instead, and nothing is raised here.
+
+    Args:
+        engine: The session's engine.
+        failure: The exception the call raised, if it failed.
+    """
+    raised: Optional[Warning] = None
+    for kind, code, text in engine._take_losses():
+        category = _LOSS_WARNINGS.get(kind, DataLossWarning)
+        try:
+            warnings.warn(category(f"{text} [{code}]", code), skip_file_prefixes=_PACKAGE)
+        except Warning as promoted:
+            noted = failure if failure is not None else raised
+            if noted is None:
+                raised = promoted
+            else:
+                noted.add_note(f"{type(promoted).__name__}: {promoted}")
+    if raised is not None:
+        raise raised
+
+
+def _native(engine: _Engine, operation: Any, *args: Any) -> Any:
+    """Calls one of the engine's methods, then raises the losses it reported as warnings.
+
+    A failed call still raises them, as it can have lost data it couldn't take back, but its own
+    exception stays the one raised: a warning a filter turns into an error is added to it as a
+    note.
+
+    Args:
+        engine: The session's engine.
+        operation: The engine method.
+        *args: Its arguments.
+
+    Returns:
+        What the method returned.
+    """
+    try:
+        result = operation(*args)
+    except BaseException as failure:
+        _warn_losses(engine, failure)
+        raise
+    _warn_losses(engine)
+    return result
 
 
 def __getattr__(name: str) -> Any:
@@ -120,8 +251,12 @@ class Layer:
 
     @property
     def count(self) -> int:
-        """How many features the layer holds."""
-        return int(self.info.get("features") or 0)
+        """How many features the layer holds: for a layer read in place, its source's total (for a
+        large PostGIS table the planner's estimate, not an exact count), or the features loaded now
+        when the source doesn't say how many, which may be only part of the layer. 0 for a raster."""
+        info = self.info
+        found = info.get("features")
+        return int((info.get("loaded") if found is None else found) or 0)
 
     @property
     def bounds(self) -> Optional[Tuple[float, float, float, float]]:
@@ -487,8 +622,10 @@ class _Api:
     # Layers --------------------------------------------------------------------------------
 
     def layers(self) -> List[Dict[str, Any]]:
-        """The active map's layers, top first, each with its id, name, type, feature count,
-        fields, renderer and visibility."""
+        """The active map's layers, top first, each with its id, name, type, feature count
+        (``features``: a layer read in place gives its source's total, an estimate for a large
+        PostGIS table, or None; ``loaded`` is how many are in memory; both are in a feature layer's
+        entry only, not a raster's), fields, renderer and visibility."""
         return list(self.info().get("layers", []))
 
     def layer_names(self) -> List[str]:
@@ -681,13 +818,16 @@ class _Api:
         """What the map shows, as ``(west, south, east, north)`` in degrees."""
         return tuple(self.info()["extent"])  # type: ignore[return-value]
 
-    def set_basemap(self, name: str) -> Any:
+    def set_basemap(self, name: str, color: Optional[str] = None) -> Any:
         """Sets the map's basemap.
 
         Args:
             name: ``"paper"``, ``"midnight"``, ``"ocean"``, ``"atlas"`` or ``"blank"``.
+            color: The blank basemap's paper colour, ``"#RRGGBB"`` (left as it was when not given).
         """
-        return self.run("map.basemap", name=name)
+        if color is None:
+            return self.run("map.basemap", name=name)
+        return self.run("map.basemap", name=name, color=color)
 
     def set_center(
         self,
@@ -844,8 +984,7 @@ class Session(_Api):
             encoded = json.dumps(merged, default=_jsonable, allow_nan=False) if merged else ""
         except ValueError as e:
             raise ValueError(f"{command}: parameters must be finite numbers, text, lists and dicts ({e})") from e
-        text = self._engine.run(command, encoded)
-        return json.loads(text)
+        return json.loads(_native(self._engine, self._engine.run, command, encoded))
 
     def notices(self) -> List[Tuple[str, bool]]:
         """What commands have reported since the last call: warnings about a file, a tool's
@@ -863,7 +1002,7 @@ class Session(_Api):
             layer: The layer's id.
             selected: Only its selected features.
         """
-        return self._engine.layer_geojson(layer, selected)
+        return _native(self._engine, self._engine.layer_geojson, layer, selected)
 
     def _root(self) -> "Session":
         """The session that holds the project: this one."""
@@ -885,7 +1024,7 @@ class Session(_Api):
         Returns:
             The JSON text; ``run("project.openText", text=...)`` opens it.
         """
-        return self._engine.project_json()
+        return _native(self._engine, self._engine.project_json)
 
     # Maps ----------------------------------------------------------------------------------
 
@@ -909,7 +1048,9 @@ class Session(_Api):
             The PNG bytes.
         """
         png = bytes(
-            self._engine.render_png(
+            _native(
+                self._engine,
+                self._engine.render_png,
                 None if width is None else float(width),
                 None if height is None else float(height),
                 None if dpi is None else float(dpi),

@@ -25,14 +25,30 @@ archives do here; the package file itself is smaller. `gp.env` reports the limit
 (or any, added with `"stream": true`) is read in place and stays out of the project file; a
 smaller one is loaded whole.
 
+A layer kept in the project is saved in the coordinate system it is held in: a layer read from a
+file in its own system (a UTM Shapefile, say) keeps that system and its coordinates to the last
+digit, and opens again held as it was, drawn, edited and exported as before. Layer files, map
+files, project and map packages, autosave and recovery keep them too; a mobile map package that
+simplifies its layers does so in longitude/latitude and saves them there. Such a project, map or layer
+file needs this version or a later one: an older release refuses it, naming
+`native-coordinates`, rather than read its coordinates as longitude/latitude. Layers in
+longitude/latitude are saved as before and don't need it.
+
 **Open** also accepts a project package (`.rgispkg`), as do drag-and-drop and the desktop
 command line. A package opens as a new, unsaved project; Save writes a plain `.rgis` file.
 Opening or creating a project clears undo history; saving does not.
 
+A project, package, template, map, layer or style file, or a field package brought back, received
+from the internet reaches only the internet: one opened by its web address (`?project=`), or given
+as text by the AI Assistant, MCP or a plugin. An address it names on this computer or the local network isn't read. A file you
+open from your own disk reaches your own servers as before. Either way, opening a file that names
+such addresses says how many, and names the first three. One that something received from the
+internet named earlier in the session stays held, and the notice says so.
+
 This version already reads format 2, a newer `.rgis` format
 ([#1853](https://github.com/opengeos/RustGIS/issues/1853)), when the file needs nothing this
-version lacks, and saves it in the format it writes today. A project, package, template, map or
-layer file that needs something this version can't read (what it lists under `requires`) is
+version lacks, and saves it in the format it writes today. A project, package, template, map,
+layer or layout file that needs something this version can't read (what it lists under `requires`) is
 refused, naming what it needs, rather than opened without it; one of a newer format still asks
 you to update RustGIS.
 
@@ -145,7 +161,7 @@ isn't itself an entry in the log, as a saved file is). **Clear Log** empties it 
   entry, even when the next command answers it. New entries also carry
   `rustgis_version`, the version that executed the command, and `inputs`, the local files actually
   opened by its readers (including sidecars and a script's child commands). SQLite journal/WAL
-  companions present at read time are included too. Each fingerprint has
+  companions and a DuckDB database's `.wal` present at read time are included too. Each fingerprint has
   an absolute `path`, `size` in bytes, `modified_ns` (nanoseconds since 1970 UTC, as text), and
   `sha256` when cheaply available. RustGIS reuses existing digests or hashes buffers already in
   memory up to 8 MiB; it never rereads a large input just for the log. Streamed, random-access
@@ -158,11 +174,16 @@ isn't itself an entry in the log, as a saved file is). **Clear Log** empties it 
   also stops fingerprint collection on background jobs started while it is off. The log captures local reads RustGIS makes; it cannot enumerate files
   opened internally by another program or include metadata the browser's upload did not supply.
   GDAL conversions name the original local file, including cache hits; DuckDB conversions name
-  the explicitly supplied local database, when there is one. Conversion caches and
-  temporary GeoPackage copies and reloads of files just exported are excluded. ER Mapper headers
-  include plainly named `DataFile` companions beside the header when cheaply identifiable;
-  observing them never adds a validation requirement to conversion. Files inside a database folder
-  opened by another program are not enumerated.
+  the explicitly supplied local database, when there is one. A later read of a conversion names
+  the original as it was when the conversion was opened, not as it is by then. Conversion caches
+  and temporary GeoPackage copies and reloads of files just exported are excluded. ER Mapper
+  headers include their `DataFile` beside the header, or, when they name none, GDAL's default
+  (the header's name without `.ers`) when it is there; observing them never adds a validation
+  requirement to conversion. A folder another program opens (a File Geodatabase read through GDAL)
+  lists the files inside it, up to 1,000 files 8 folders deep and 10,000 files and folders looked at. Where a list can't be complete (a
+  larger folder, a header that couldn't be read, a data file elsewhere or missing, a linked ER Mapper
+  dataset), a fingerprint of that path carries `incomplete`, saying why, and has no size, time or
+  digest; these marks are kept when an entry's list is cut to 100.
   Older exported entries lack these optional fields, so their version and inputs are unknown.
 - **For the session only:** the log is kept in memory, across the projects opened or made in the
   session, until RustGIS closes or the log is cleared. A saved project, its recovery copy, a
@@ -209,6 +230,8 @@ An absolute data path is tried first, then its filename under `dir` (the project
 default). A desktop project may reference files outside that folder; import projects you trust
 to select those files. Browser imports can use inline GeoJSON and web addresses; local paths need desktop.
 A web app link such as `?project=https://example.org/watershed.geolibre` imports the same map.
+A GeoLibre project read from the internet (by `url`, a link, or JSON the AI Assistant, MCP or a
+plugin gives) reaches only the internet, as other [received projects](#projects) do.
 This startup link takes precedence over other data/style links so download timing cannot change
 which map receives them.
 
@@ -242,7 +265,31 @@ Its layers come in the layer tree's order, each from its file (GeoPackage, Shape
 GeoTIFF and the other formats RustGIS reads, a SpatiaLite table, a GPX file's waypoints, routes
 or tracks), a CSV of points or WKT geometry, XYZ tiles (raster or vector, from their address),
 an MBTiles file on this computer (raster or vector), a PMTiles archive (raster or vector, a file
-or a web address) or a WMS layer, unchecked layers and groups hidden. A memory
+or a web address) or a web service, unchecked layers and groups hidden. A web service's layer
+comes in as **Add Web Data** adds it, from the service: a WMS or WMTS layer; a WFS feature type or
+an OGC API collection, as features in the QGIS layer's style (a filter of the form `SELECT * FROM t
+WHERE …` becomes its definition query; another query is noted); an ArcGIS feature layer (of a
+feature or map service) as features, a map service's map or one of its layers drawn alone (the whole
+map, noted, when the service doesn't list that layer), an image service's image, or a vector tile
+service's tiles in the service's own style; a WCS coverage, read once over the view the project was
+saved with (all the way round a pole it holds), or whole when the project has no saved view RustGIS
+can use (or no coordinate system its view could be read in), noted either way (QGIS asks for each
+view). A WMTS layer is drawn from the service's Web Mercator tile matrix set where it has one, else
+from one in its own system, noted, as QGIS's choice of set isn't read. An OGC API collection its
+service answers with tiles comes in as tiles, its filter and style noted; one that offers only
+tiles, which a QGIS OGC API Features layer can't name, is left out, noted. Two layers on the same tiles (two map service layers drawn
+as its whole map, say) come in once, noted. A login the layer used (a user name and password, a
+token or key, or QGIS's saved authentication) isn't carried over and is noted: the service is asked
+with the login saved in RustGIS for it, if there is one. Other source settings RustGIS doesn't read
+(a WMS layer's own style, say) are noted by name (the first 32, the rest counted); one with no
+value, which may be a key written on its own, is taken as a login, never named. A service that
+doesn't answer, or doesn't list the layer, leaves that layer out, noted. In the web app, a web
+service's layer is left out, noted: add it with **Home › Add › Add Data › From Service**. On the
+desktop, the import runs in the background, with its progress (layers done of the project's) and
+Cancel: the map comes in once every layer has been read and every service has answered, and a
+cancelled import adds nothing. A service whose login RustGIS keeps is asked with that login, which
+is opened first if it isn't yet (a saved login read, or a choice of connection asked for); one that
+can't be opened leaves the layer out, noted. A memory
 layer comes in empty with its fields, as QGIS opens it (QGIS doesn't save its features). A
 virtual layer that selects every column of one file's layer (`SELECT * FROM t`, with or without
 a `WHERE` clause, its fields named with or without the table, or no query) comes in as that
@@ -302,7 +349,11 @@ Each layer keeps its look:
   rendering passes as their levels when the renderer draws in symbol levels; marker and hashed
   lines as strokes of markers or hash marks, at their places (intervals, vertices, the ends, the
   middle), turned with the line, their markers' offsets and angles kept; font markers as
-  characters of their font, on points and along lines; a marker symbol of several layers, or one
+  characters of their font, on points and along lines; raster image and SVG markers as
+  [image markers](cartography.md#symbology) of their PNG, JPEG or SVG (embedded in the file, or a
+  file of their own, relative to the project's folder or, in a style, to the style's; an SVG in its
+  layer's fill, outline and outline width where it takes them, as `param(fill)`), on points
+  (anchored where QGIS anchors them) and along lines; a marker symbol of several layers, or one
   shifted, turned or anchored off its centre, as a point's marks; a marker angle taken from a
   field (`"field"` or `- "field"`) as the layer's rotation field; a fill symbol of several layers
   as stacked fills, its brush patterns (horizontal, vertical, diagonal, cross) and line pattern
@@ -376,9 +427,22 @@ before, the rest (functions, arithmetic, `CASE`, `@map_scale`) as they are, for 
 [expression language](expressions.md), QGIS's map scale (`@map_scale`, `$scale`) read as RustGIS's
 (see below), in filters and in data-defined symbol and label settings. One it can't read on the layer (a function or variable it
 lacks, a field the layer hasn't) is noted and left out, as is one measuring with `$area`,
-`$perimeter` or `$length`, which QGIS gives in the project's units. What RustGIS doesn't draw as QGIS does is drawn as
+`$perimeter` or `$length`, which QGIS gives in the project's units. RustGIS matches text ignoring
+letter case (`=`, `IN`, `LIKE`, `<`, `>`, `BETWEEN`), where QGIS's rules, and `=`, `IN`, `<`, `>` and
+`BETWEEN` in a GeoPackage's or virtual layer's filter, tell case apart (GDAL's `LIKE` ignores case in
+a GeoPackage's filter too, SQLite's in a virtual layer's ignores it for ASCII letters). A Shapefile's
+filter, read by OGR SQL, ignores ASCII case in `=`, `IN`, `<`, `>` and `BETWEEN` too, and tells it
+apart in `LIKE`. A layer whose filter or rules compare text that way is noted, as is a `NOT IN` list
+holding `NULL`, which QGIS takes as unknown and RustGIS skips. What RustGIS doesn't draw as QGIS does is drawn as
 near as it can, or left out, and said: the import's notes list, layer by layer, what was
-approximated (vector tile styles, a memory layer's fields of kinds RustGIS hasn't as text, gradient and shapeburst fills' offsets left out and colour ramps other than gradients drawn from their first colour to their last, SVG, raster and random fills and dense brushes as a tint of their colour, SVG markers as circles,
+approximated (vector tile styles, text matched ignoring letter case, a memory layer's fields of kinds RustGIS hasn't as text, gradient and shapeburst fills' offsets left out and colour ramps other than gradients drawn from their first colour to their last, SVG, raster and random fills and dense brushes as a tint of their colour,
+raster image and SVG markers whose image RustGIS can't use as circles (one at a web address, which it
+doesn't fetch, on a network share (`\\host\share`, `file://host/share`), a relative name with `://` in it, or kept inside a `.qgz`; one a field or an expression gives, which RustGIS doesn't evaluate; a file that doesn't open or isn't a PNG, JPEG or SVG; one past
+2 MiB of base64, 2048 × 2048 pixels or as much to draw, an SVG with filters, text, images, animation or links to other files, the images it keeps or the pixels or memory of marker images it decodes
+until it restarts; an SVG of QGIS's own library, which RustGIS doesn't bring),
+custom parameters a style gives an SVG marker left unapplied, an SVG marker in its layer's colours
+as a circle when a field or an expression sets its colours or outline width, image markers of a fixed aspect ratio in their image's own,
+see-through ones opaque and those anchored off their centre along lines centred,
 dashed polygon outlines solid, label halos with sharp corners drawn round and blended ones drawn
 over the map, label backgrounds of other shapes drawn as rectangles, label distances from lines
 and polygons, a distance around points moved straight up, labels wrapped at a shortest line
@@ -399,6 +463,8 @@ A QGIS layer style (`.qml`) styles the selected layer the same way, a feature la
 "…/roads.qml"}`). A raster style that reads a band the raster hasn't is noted and leaves the
 raster as it was. On a raster still loading (a remote file), the bands can't be checked yet: the
 style is applied, noted as unchecked, and a band the file hasn't is drawn from its last band.
+In the desktop app the style file and its raster image and SVG markers' files are read in the
+background, with Cancel: the layer is styled once they are read, and a cancelled import leaves it as it was.
 
 RustGIS works out a map's scale with the OGC's 0.28 mm screen pixel, QGIS at 96 pixels to the
 inch, so the same view is a larger scale in QGIS; scales from QGIS (reference scales, visibility
@@ -424,13 +490,26 @@ such as **Tools**, **Symbology**, **Labeling**, **Format** and **AI Assistant** 
 tabs: select a tab to bring it forward, or its × to close it. Right-click a tab to close it,
 the other panes or all panes; an overflow menu lists tabs that do not fit.
 
-Right-click a map or layout tab (or its entry in Browser) to **Rename**, **Duplicate** or
-**Delete** it. Deletion asks for confirmation; a project must keep at least one map.
+Right-click a map or layout tab (or its entry in Browser) to **Rename**, **Duplicate**,
+**Move Up**, **Move Down** or **Delete** it. The map's entry at the top of the Layers pane has
+the same menu. A map's menu also pastes copied layers onto it and, for the map in view, has
+**Coordinate System…** (see [Projections](maps.md#projections)). Deletion asks for
+confirmation; a project must keep at least one map. Drag a map or layout tab to another place to
+change the order of the maps or the layouts (maps stay before layouts); near the ends of a strip
+whose tabs don't all fit, the tabs scroll. In Browser, drag a map or layout up or down its list
+the same way; near the Browser's top or bottom, the list scrolls, the row you drag is filled, and
+a line across the list shows where it will land. On a touch screen a swipe scrolls the tab
+strips and the Browser's lists; to drag a tab, a row or a layer, hold it until its menu opens,
+then move your finger (the menu closes and the item follows). The map or layout in view stays
+in view, each move is one undo step, and the order is saved with the project. From scripts: `map.move` and
+`layout.move`, with the name and the new place (`"to"`: 0 for the first).
 
 Click **Command Search** at the right of the title bar or on the Help tab, or press ++ctrl+k++
 (++cmd+k++ on macOS). Search by command name, ID or ribbon location; analysis tools, workflow
 names, plugin commands and plugin panels are searchable too. Click a result, or press Enter to
-choose the first available one. Commands that need inputs open their dialog, pane or workflow when one
+run the highlighted one: the first available result, until ++up++ and ++down++ move the highlight.
+The first ten available results show a number: ++ctrl+1++ to ++ctrl+9++ and ++ctrl+0++ (++cmd+1++ …
+++cmd+0++ on macOS) run them directly. Commands that need inputs open their dialog, pane or workflow when one
 is available; unavailable commands stay visible but disabled, with the reason on hover.
 Use scripts or the assistant for parameterized commands without an interactive entry point.
 
@@ -591,7 +670,8 @@ duplication and nudging have their own [layout shortcuts](layouts.md#layouts).
   Sync sends changed, new and deleted features back and refreshes it. A feature changed in the
   map since the last sync and also edited or deleted offline takes the offline version, with a
   warning naming it (Undo reverts the whole sync, restoring the map's version); an offline edit
-  to a feature since deleted from the map is dropped, with a warning too. **Package for the Field**
+  to a feature since deleted from the map is dropped, with a warning too. **Conflicts** keeps the
+  version that lost each time, by area, until it is dismissed. **Package for the Field**
   and **Bring Back** carry an area to a phone and its edits back (see [Field Work](field-work.md)).
   **Feature Cache** prepares
   every layer's geometry for the current projection (Fill, Empty, Cancel, Auto Cache).

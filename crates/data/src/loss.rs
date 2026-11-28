@@ -1,0 +1,618 @@
+//! Shared classification for data-loss notices, independent of their wording.
+//!
+//! A code's identifier is public: scripts match on it (`rustgis-cli run --strict --allow`), so it
+//! is never translated, renamed or reused. The guide has an entry for each code ([`GUIDE`]), checked by
+//! `the_guide_lists_every_code`.
+
+/// What happened to the data.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum LossKind {
+    Dropped,
+    Changed,
+    Approximated,
+    Assumed,
+}
+
+impl LossKind {
+    /// Every kind, in the order the guide lists them.
+    pub const ALL: [LossKind; 4] = [Self::Dropped, Self::Changed, Self::Approximated, Self::Assumed];
+
+    /// A language-independent name for this kind of loss.
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::Dropped => "dropped",
+            Self::Changed => "changed",
+            Self::Approximated => "approximated",
+            Self::Assumed => "assumed",
+        }
+    }
+
+    /// The kind this identifier names.
+    pub fn from_id(id: &str) -> Option<LossKind> {
+        Self::ALL.into_iter().find(|kind| kind.id() == id)
+    }
+}
+
+/// Declares the codes once, so the list of every code can't miss one.
+macro_rules! loss_codes {
+    ($($code:ident => ($id:literal, $kind:ident, $meaning:literal, $action:literal $(,)?),)*) => {
+        /// The specific cause of a loss. Add causes here so producers use the same code for the
+        /// same loss.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+        #[non_exhaustive]
+        pub enum LossCode {
+            $($code,)*
+        }
+
+        impl LossCode {
+            /// Every code, in the order they are declared.
+            pub const ALL: &'static [LossCode] = &[$(Self::$code,)*];
+
+            /// The registry entry that supplies the untranslated identifier and remediation.
+            pub const fn spec(self) -> LossSpec {
+                match self {
+                    $(Self::$code => LossSpec { id: $id, kind: LossKind::$kind, meaning: $meaning, action: $action },)*
+                }
+            }
+        }
+    };
+}
+
+loss_codes! {
+    DroppedLegend => (
+        "dropped.legend",
+        Dropped,
+        "A map service offered legend pictures that RustGIS does not show, so they were left out. These are pictures with addresses that fail RustGIS's checks, are in another format, or past the limit on legends per layer.",
+        "Use a service with short HTTP or HTTPS addresses for its legend pictures.",
+    ),
+    DroppedRing => (
+        "dropped.ring",
+        Dropped,
+        "A polygon ring was left out. Rings that could not be read, or that have no area, are skipped, and a format with no holes keeps only the outer edge of each polygon.",
+        "Correct the unreadable polygon ring in the source, or write to a format that holds holes, such as GeoPackage.",
+    ),
+    DroppedExtraAttributes => (
+        "dropped.extra-attributes",
+        Dropped,
+        "A row had more attribute values than the layer has fields, and the extra values were not kept.",
+        "Add fields for the extra attribute values or remove those values from the input."
+    ),
+    DroppedTime => (
+        "dropped.time",
+        Dropped,
+        "A date-time was written to a date field, which keeps only the day, so the time of day was lost.",
+        "Write to a date-time field to keep the time of day.",
+    ),
+    DroppedValue => (
+        "dropped.value",
+        Dropped,
+        "A value could not be kept and was read or written as empty (null). Examples are spreadsheet error cells, text in a date or yes/no column, and a result that is not a number.",
+        "Correct the value or use a destination field that can hold it.",
+    ),
+    DroppedCalculationResult => (
+        "dropped.calculation-result",
+        Dropped,
+        "A calculation gave no result for some rows, so the field was left empty there. The input may have no place that can be given in longitude and latitude, or the result may be too large to hold.",
+        "Correct the expression or check the input rows named in the notice."
+    ),
+    DroppedZm => (
+        "dropped.zm",
+        Dropped,
+        "Z (height) or M (measure) values were not kept. RustGIS keeps x and y only.",
+        "Keep the source file where heights or measures matter: RustGIS keeps x and y only."
+    ),
+    DroppedCrsName => (
+        "dropped.crs-name",
+        Dropped,
+        "A coordinate system's name or definition could not be written with the data, so the file holds the coordinates without it.",
+        "Keep the source file's coordinate system definition with the export, or export in WGS 84, which every format can name."
+    ),
+    DroppedFeature => (
+        "dropped.feature",
+        Dropped,
+        "Whole features, rows or items were left out because they could not be read or are not supported.",
+        "Correct those features in the source, or read the source in the way the notice suggests."
+    ),
+    DroppedGeometry => (
+        "dropped.geometry",
+        Dropped,
+        "A feature's geometry could not be read or written. The feature was kept without its place, or the place was left out.",
+        "Correct the geometry in the source, or give the coordinate system its coordinates are in."
+    ),
+    DroppedOverLimit => (
+        "dropped.over-limit",
+        Dropped,
+        "RustGIS read only part of the data because it is past a size limit.",
+        "Read less at once, such as by filtering or clipping the source first."
+    ),
+    ChangedTruncated => (
+        "changed.truncated",
+        Changed,
+        "A number lost its fractional part because the field holds whole numbers.",
+        "Use a decimal field to keep the fractional part.",
+    ),
+    ChangedFieldName => (
+        "changed.field-name",
+        Changed,
+        "A field name was changed to fit the format it was written to.",
+        "Use field names the format holds: at most 10 bytes and unique ignoring case for a Shapefile, unique ignoring case for a GeoPackage."
+    ),
+    ChangedCut => (
+        "changed.cut",
+        Changed,
+        "Text was cut short to fit a format or a limit.",
+        "Shorten the text to what the format holds (254 bytes for a Shapefile; nothing past a NUL character), or write to a format without the limit, such as GeoPackage."
+    ),
+    ChangedBody => (
+        "changed.body",
+        Changed,
+        "Longitude and latitude on a body other than the Earth were written as Earth coordinates, because the format cannot say which body they are on.",
+        "Export in the layer's own coordinate system, which keeps its body.",
+    ),
+    ChangedEncoding => (
+        "changed.encoding",
+        Changed,
+        "Text that is not valid in the encoding it was read with was read with a replacement character in its place.",
+        "Put a .cpg file naming the file's own encoding beside it."
+    ),
+    ChangedRounded => (
+        "changed.rounded",
+        Changed,
+        "A number or time was rounded to what the format or the field holds.",
+        "Keep the source file where finer values matter, or write to a format that holds them (times finer than the format keeps, numbers past a dBase field's precision, or whole numbers past 2^53 in a decimal field)."
+    ),
+    ChangedPosition => (
+        "changed.position",
+        Changed,
+        "Positions were moved to fit the coordinate system they were written in, for example vertices beyond 85.05 degrees north or south in Web Mercator.",
+        "Export in a coordinate system that holds the positions, such as WGS 84."
+    ),
+    ApproximatedDatum => (
+        "approximated.datum",
+        Approximated,
+        "A datum RustGIS does not shift was treated as WGS 84, so places may be a little off.",
+        "Export in the layer's own coordinate system, or give that system with a known transformation to WGS 84."
+    ),
+    ApproximatedCurve => (
+        "approximated.curve",
+        Approximated,
+        "Curves, circles or rotated boxes were drawn or written as straight segments.",
+        "Keep the source file where exact curves matter: RustGIS draws curves as straight segments."
+    ),
+    AssumedNullMarker => (
+        "assumed.null-marker",
+        Assumed,
+        "A value written as the text <Null>, which some programs write for a missing value, was read as empty (null).",
+        "Write the value another way if the text Null is meant as text, not as an empty value."
+    ),
+    AssumedCrs => (
+        "assumed.crs",
+        Assumed,
+        "The file does not say which coordinate system its coordinates are in, or says one RustGIS cannot use, so RustGIS read them as longitude and latitude (WGS 84).",
+        "Give the coordinate system the coordinates are in (\"crs\" when adding the data, or Define Projection)."
+    ),
+    AssumedEncoding => (
+        "assumed.encoding",
+        Assumed,
+        "The file does not name its text encoding, or names one RustGIS does not read, so RustGIS assumed one (UTF-8, or Latin-1 for a DXF).",
+        "Give the file's encoding in a form RustGIS reads: a .cpg beside a Shapefile or dBASE file naming UTF-8 or its Windows code page, or a DXF saved as UTF-8."
+    ),
+}
+
+/// The guide's page of loss codes, which has an entry for each, anchored by its identifier.
+pub const GUIDE: &str = "https://rustgis.app/user-guide/loss-codes/";
+
+impl LossCode {
+    /// The address of this code's entry in the guide: what it means, where it is said and what to
+    /// do about it.
+    pub fn doc_url(self) -> String {
+        format!("{GUIDE}#{}", self.spec().id)
+    }
+
+    /// The code this identifier names.
+    pub fn from_id(id: &str) -> Option<LossCode> {
+        Self::ALL.iter().copied().find(|code| code.spec().id == id)
+    }
+}
+
+/// A code's identifier, effect on the data, and what the user can do about it.
+pub struct LossSpec {
+    pub id: &'static str,
+    pub kind: LossKind,
+    /// What happened to the data, said the same way wherever the code comes from: the app shows it
+    /// beside a notice, offline, and the guide's entry opens with it.
+    pub meaning: &'static str,
+    pub action: &'static str,
+}
+
+/// A message produced at the point a reader or tool detects a loss.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LossMessage {
+    pub code: LossCode,
+    pub text: String,
+}
+
+/// Something a reader, writer or tool says, and the loss it reports, if any: the code travels
+/// with the text wherever the text goes, to the notice that says it.
+///
+/// It has no `Display` and turns into no `String`, so a code isn't dropped by formatting the note
+/// or passing it on as text: [`Note::prefixed`] and [`Note::map_text`] keep it. The words alone
+/// ([`Note::text`], [`Note::as_str`], [`Notes::texts`]) are for sinks that show or store text
+/// only, such as a manifest or a refusal's message; a note read through them loses its code.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Note {
+    pub text: String,
+    pub loss: Option<LossCode>,
+    /// What the note counts, for code that groups or adds up notes: it reads this, never the
+    /// words, which may be reworded or translated. Boxed, so a note without one stays small.
+    pub tally: Option<Box<Tally>>,
+}
+
+impl Note {
+    /// A note that reports a loss.
+    pub fn loss(code: LossCode, text: impl Into<String>) -> Self {
+        Self { text: text.into(), loss: Some(code), tally: None }
+    }
+
+    /// A note that reports no loss.
+    pub fn plain(text: impl Into<String>) -> Self {
+        Self { text: text.into(), loss: None, tally: None }
+    }
+
+    /// A note that says `tally` in its own words ([`Tally::text`]), with the loss it reports, if any.
+    pub fn tallied(loss: Option<LossCode>, tally: Tally) -> Self {
+        Self { text: tally.text(), loss, tally: Some(Box::new(tally)) }
+    }
+
+    /// The same note, counting `tally`.
+    pub fn with_tally(self, tally: Tally) -> Self {
+        Self { tally: Some(Box::new(tally)), ..self }
+    }
+
+    /// The same note, its text after `prefix: ` (the layer or file it is about).
+    pub fn prefixed(self, prefix: &str) -> Self {
+        Self { text: format!("{prefix}: {}", self.text), ..self }
+    }
+
+    /// The same note, its text changed by `f` (a qualifier added).
+    pub fn map_text(self, f: impl FnOnce(String) -> String) -> Self {
+        Self { text: f(self.text), ..self }
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.text
+    }
+
+    pub fn contains(&self, pattern: &str) -> bool {
+        self.text.contains(pattern)
+    }
+
+    pub fn starts_with(&self, pattern: &str) -> bool {
+        self.text.starts_with(pattern)
+    }
+
+    pub fn ends_with(&self, pattern: &str) -> bool {
+        self.text.ends_with(pattern)
+    }
+}
+
+impl From<String> for Note {
+    fn from(text: String) -> Self {
+        Self::plain(text)
+    }
+}
+
+impl From<&str> for Note {
+    fn from(text: &str) -> Self {
+        Self::plain(text)
+    }
+}
+
+impl From<&String> for Note {
+    fn from(text: &String) -> Self {
+        Self::plain(text.as_str())
+    }
+}
+
+impl From<LossMessage> for Note {
+    fn from(loss: LossMessage) -> Self {
+        Self::loss(loss.code, loss.text)
+    }
+}
+
+/// A plain note equals its words; a note that reports a loss equals no plain text.
+impl PartialEq<str> for Note {
+    fn eq(&self, other: &str) -> bool {
+        self.loss.is_none() && self.text == other
+    }
+}
+
+impl PartialEq<&str> for Note {
+    fn eq(&self, other: &&str) -> bool {
+        self == *other
+    }
+}
+
+impl PartialEq<String> for Note {
+    fn eq(&self, other: &String) -> bool {
+        self == other.as_str()
+    }
+}
+
+/// Who found what a [`Tally`] counts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Finder {
+    /// GDAL's conversion of a file RustGIS doesn't read itself.
+    Gdal,
+    /// DuckDB's conversion of a table.
+    Duckdb,
+    /// RustGIS's own check.
+    Rustgis,
+}
+
+impl Finder {
+    fn prefix(self) -> &'static str {
+        match self {
+            Self::Gdal => "GDAL: ",
+            Self::Duckdb => "DuckDB: ",
+            Self::Rustgis => "",
+        }
+    }
+}
+
+/// What a [`Tally`] counts.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Counted {
+    /// Features or rows of another geometry type than the layer's, left out.
+    OtherGeometryType,
+    /// Rows without a geometry, left out.
+    RowsWithoutGeometry,
+    /// Features whose Z or M values were dropped.
+    ZmDropped,
+    /// Rows that couldn't be read while checking a replacement.
+    UnreadableRows,
+    /// A layer with no declared coordinate system, left unprojected: its count is 1.
+    NoDeclaredCrs,
+    /// Integer overflow warnings, whatever value overflowed.
+    IntegerOverflow,
+    /// Times a converting program gave this warning, in its own words.
+    Warning(String),
+}
+
+/// What a note counts, how many and who found it: what notes from several layers are grouped and
+/// added up by, so that rewording a note changes no decision or total.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Tally {
+    pub by: Finder,
+    pub counted: Counted,
+    /// How many, or `None` where the number isn't known.
+    pub count: Option<u64>,
+}
+
+impl Tally {
+    pub fn new(by: Finder, counted: Counted, count: Option<u64>) -> Self {
+        Self { by, counted, count }
+    }
+
+    /// What this count says, naming no layer, so that it also says a total over several.
+    pub fn text(&self) -> String {
+        let n = self.count.map_or_else(|| "an unknown number of".to_string(), |n| n.to_string());
+        let what = match (&self.counted, self.by) {
+            (Counted::OtherGeometryType, Finder::Duckdb) => match self.count {
+                Some(_) => format!("{n} rows of another geometry type were left out"),
+                None => format!("{n} rows of another geometry type may have been left out"),
+            },
+            (Counted::OtherGeometryType, _) => match self.count {
+                Some(_) => format!("{n} features of another geometry type were left out"),
+                None => format!("{n} features of another geometry type may have been left out"),
+            },
+            (Counted::RowsWithoutGeometry, _) => match self.count {
+                Some(_) => format!("{n} rows without a geometry were left out"),
+                None => format!("{n} rows without a geometry may have been left out"),
+            },
+            (Counted::ZmDropped, Finder::Gdal) => match self.count {
+                Some(_) => format!("{n} source feature(s) had Z or M coordinates; conversion keeps only XY coordinates"),
+                None => format!("{n} source feature(s) may have had Z or M coordinates dropped; conversion keeps only XY coordinates"),
+            },
+            (Counted::ZmDropped, _) => crate::zm_note(self.count),
+            (Counted::UnreadableRows, _) => format!("{n} rows could not be read while checking the replacement"),
+            // Said of each layer that has none, so with no count.
+            (Counted::NoDeclaredCrs, _) => "no declared coordinate system; the coordinates were left unprojected".to_string(),
+            (Counted::IntegerOverflow, _) => format!("{n} integer overflow warning(s)"),
+            (Counted::Warning(line), _) => format!("{line} ({n} occurrence(s))"),
+        };
+        format!("{}{what}", self.by.prefix())
+    }
+}
+
+/// What a reader, a source or a write says, in order: plain text pushed onto it stays plain, and
+/// a [`Note::loss`] keeps its code.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Notes(Vec<Note>);
+
+impl Notes {
+    pub fn new() -> Self {
+        Self(Vec::new())
+    }
+
+    pub fn push(&mut self, note: impl Into<Note>) {
+        self.0.push(note.into());
+    }
+
+    pub fn insert(&mut self, at: usize, note: impl Into<Note>) {
+        self.0.insert(at, note.into());
+    }
+
+    pub fn retain(&mut self, keep: impl FnMut(&Note) -> bool) {
+        self.0.retain(keep);
+    }
+
+    pub fn clear(&mut self) {
+        self.0.clear();
+    }
+
+    pub fn truncate(&mut self, len: usize) {
+        self.0.truncate(len);
+    }
+
+    pub fn drain(&mut self, range: impl std::ops::RangeBounds<usize>) -> std::vec::Drain<'_, Note> {
+        self.0.drain(range)
+    }
+
+    pub fn dedup(&mut self) {
+        self.0.dedup();
+    }
+
+    pub fn pop(&mut self) -> Option<Note> {
+        self.0.pop()
+    }
+
+    /// Their words alone, without their codes: for a sink that shows or stores text only.
+    pub fn texts(&self) -> impl Iterator<Item = &str> {
+        self.0.iter().map(Note::as_str)
+    }
+
+    /// Whether one of them has the text `text`, whatever its code: a match by wording alone,
+    /// where `==` with a string matches a plain note only.
+    pub fn says(&self, text: &str) -> bool {
+        self.0.iter().any(|n| n.text == text)
+    }
+
+    /// Each, its text after `prefix: `.
+    pub fn prefixed(self, prefix: &str) -> Self {
+        Self(self.0.into_iter().map(|n| n.prefixed(prefix)).collect())
+    }
+
+    pub fn into_vec(self) -> Vec<Note> {
+        self.0
+    }
+}
+
+impl std::ops::Deref for Notes {
+    type Target = [Note];
+    fn deref(&self) -> &[Note] {
+        &self.0
+    }
+}
+
+impl<N: Into<Note>> Extend<N> for Notes {
+    fn extend<I: IntoIterator<Item = N>>(&mut self, notes: I) {
+        self.0.extend(notes.into_iter().map(Into::into));
+    }
+}
+
+impl<N: Into<Note>> FromIterator<N> for Notes {
+    fn from_iter<I: IntoIterator<Item = N>>(notes: I) -> Self {
+        Self(notes.into_iter().map(Into::into).collect())
+    }
+}
+
+impl<N: Into<Note>> From<Vec<N>> for Notes {
+    fn from(notes: Vec<N>) -> Self {
+        notes.into_iter().collect()
+    }
+}
+
+impl IntoIterator for Notes {
+    type Item = Note;
+    type IntoIter = std::vec::IntoIter<Note>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.into_iter()
+    }
+}
+
+impl<'a> IntoIterator for &'a Notes {
+    type Item = &'a Note;
+    type IntoIter = std::slice::Iter<'a, Note>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.iter()
+    }
+}
+
+impl<S, const N: usize> PartialEq<[S; N]> for Notes
+where
+    Note: PartialEq<S>,
+{
+    fn eq(&self, other: &[S; N]) -> bool {
+        self.0.len() == N && self.0.iter().zip(other).all(|(a, b)| a == b)
+    }
+}
+
+impl<S> PartialEq<&[S]> for Notes
+where
+    Note: PartialEq<S>,
+{
+    fn eq(&self, other: &&[S]) -> bool {
+        self.0.len() == other.len() && self.0.iter().zip(other.iter()).all(|(a, b)| a == b)
+    }
+}
+
+impl<S> PartialEq<Vec<S>> for Notes
+where
+    Note: PartialEq<S>,
+{
+    fn eq(&self, other: &Vec<S>) -> bool {
+        self.0.len() == other.len() && self.0.iter().zip(other).all(|(a, b)| a == b)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A plain note equals its words and a coded one no plain words; prefixing, rewording,
+    /// collecting and extending keep a code; `says` matches by wording alone.
+    #[test]
+    fn notes_keep_their_codes() {
+        let plain = Note::plain("3 rows left out");
+        let coded = Note::loss(LossCode::DroppedRing, "1 ring left out");
+        assert_eq!(plain, "3 rows left out");
+        assert_ne!(coded, "1 ring left out");
+        assert_eq!(coded.clone().prefixed("a.rss"), Note::loss(LossCode::DroppedRing, "a.rss: 1 ring left out"));
+        assert_eq!(coded.clone().map_text(|t| format!("{t}, in the view")).loss, Some(LossCode::DroppedRing));
+        let mut notes: Notes = ["first"].into_iter().collect();
+        notes.push(coded.clone());
+        notes.extend([plain.clone()]);
+        assert_eq!(notes.iter().map(|n| n.loss).collect::<Vec<_>>(), [None, Some(LossCode::DroppedRing), None]);
+        assert!(notes.says("1 ring left out") && !notes.says("1 ring"));
+        assert_eq!(notes.clone().prefixed("x")[1], Note::loss(LossCode::DroppedRing, "x: 1 ring left out"));
+        assert_ne!(notes, ["first", "1 ring left out", "3 rows left out"]);
+        assert_eq!(Notes::from(vec![String::from("a")]), ["a"]);
+    }
+
+    #[test]
+    fn codes_are_unique_and_named_after_their_kind() {
+        for (i, code) in LossCode::ALL.iter().enumerate() {
+            let spec = code.spec();
+            assert!(spec.id.starts_with(&format!("{}.", spec.kind.id())), "{} is not under {}", spec.id, spec.kind.id());
+            assert!(LossCode::ALL[..i].iter().all(|other| other.spec().id != spec.id), "{} is declared twice", spec.id);
+            assert_eq!(LossCode::from_id(spec.id), Some(*code));
+        }
+        assert_eq!(LossCode::from_id("dropped"), None);
+        assert_eq!(LossKind::from_id("assumed"), Some(LossKind::Assumed));
+        assert_eq!(LossKind::from_id("dropped.ring"), None);
+    }
+
+    #[test]
+    fn the_guide_lists_every_code() {
+        let guide = include_str!("../../../docs/user-guide/loss-codes.md").replace("\r\n", "\n");
+        let headings: Vec<&str> = guide.lines().filter(|l| l.starts_with("### `")).collect();
+        for code in LossCode::ALL {
+            let spec = code.spec();
+            // The anchor each notice links to ([`LossCode::doc_url`]), and what to do under it.
+            let heading = format!("### `{0}` {{ #{0} }}", spec.id);
+            let entry = guide.split(&format!("\n{heading}\n")).nth(1).unwrap_or_default();
+            let entry = entry.split("\n### ").next().unwrap_or_default().split("\n## ").next().unwrap_or_default();
+            assert!(!entry.is_empty(), "docs/user-guide/loss-codes.md should have the entry\n{heading}");
+            let opening = entry.trim_start().split("\n\n").next().unwrap_or_default().split_whitespace().collect::<Vec<_>>().join(" ");
+            assert_eq!(opening.replace('`', ""), spec.meaning, "docs/user-guide/loss-codes.md: `{}` should open with its meaning", spec.id);
+            let action = format!("**What to do:** {}", spec.action);
+            assert!(entry.replace('\n', " ").contains(&action), "docs/user-guide/loss-codes.md: `{}` should say\n{action}", spec.id);
+            assert!(code.doc_url().ends_with(&format!("/user-guide/loss-codes/#{}", spec.id)));
+        }
+        for heading in headings {
+            let id = heading.trim_start_matches("### `").split('`').next().unwrap_or_default();
+            assert!(LossCode::from_id(id).is_some(), "docs/user-guide/loss-codes.md lists `{id}`, which is not a loss code");
+        }
+    }
+}

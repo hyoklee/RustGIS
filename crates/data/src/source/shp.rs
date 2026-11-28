@@ -11,6 +11,8 @@
 use std::fs::File;
 use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicU8;
+use std::sync::atomic::Ordering::Relaxed;
 
 mod cache;
 mod index;
@@ -19,7 +21,7 @@ mod index;
 pub use cache::use_temporary_index_dir;
 pub use cache::{Emptied, empty_index_cache};
 
-use super::{Batch, FeatureSource, Reproject, Request, SourceInfo, clamp_limit, in_request};
+use super::{Batch, FeatureSource, Reproject, Request, SourceInfo, clamp_limit};
 use crate::io::group_rings;
 use crate::{DataError, Feature, Field, FieldType, Geometry, GeometryType, Result, Value};
 use rustgis_geom::{Coord, Extent};
@@ -68,6 +70,53 @@ pub struct ShpSource {
     table: Table,
     encoding: crate::dbf::DbfEncoding,
     reproject: Reproject,
+    /// Whether every record's stored box holds its shape, as reads by area take the boxes on
+    /// trust: [`BOXES_UNKNOWN`] until a whole read has looked, then [`BOXES_HOLD`] or
+    /// [`BOXES_DONT`].
+    boxes: AtomicU8,
+    /// The `.shp`'s and the `.dbf`'s versions as opened
+    /// ([`FeatureSource::same_as_opened`]).
+    stamps: [Option<Stamp>; 2],
+}
+
+/// What a file's metadata says of its version ([`FeatureSource::same_as_opened`]): its size and
+/// modification time and, on Unix, its identity and change time, which a write of the same size
+/// within the clock's step still moves. `None` without a modification time: then no copy of what
+/// was read is trusted.
+#[derive(PartialEq, Eq)]
+struct Stamp {
+    len: u64,
+    modified: std::time::SystemTime,
+    #[cfg(unix)]
+    identity_and_change: (u64, u64, i64, i64),
+}
+
+impl Stamp {
+    fn of(path: &Path) -> Option<Stamp> {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        let m = std::fs::metadata(path).ok()?;
+        Some(Stamp {
+            len: m.len(),
+            modified: m.modified().ok()?,
+            #[cfg(unix)]
+            identity_and_change: (m.dev(), m.ino(), m.ctime(), m.ctime_nsec()),
+        })
+    }
+}
+
+/// Not yet looked at ([`ShpSource::boxes`]).
+const BOXES_UNKNOWN: u8 = 0;
+/// Every stored box holds its shape.
+const BOXES_HOLD: u8 = 1;
+/// Some stored box misses part of its shape: reads by area leave that shape out.
+const BOXES_DONT: u8 = 2;
+
+/// Whether `b`, a stored box as [`record_box`] gives it (rounded outward to f32, as the index
+/// keeps it), holds `e`: a box that held the shape still does once rounded outward.
+fn holds(b: [f32; 4], e: &Extent) -> bool {
+    let [x0, y0, x1, y1] = b.map(f64::from);
+    x0 <= e.min_x && y0 <= e.min_y && x1 >= e.max_x && y1 >= e.max_y
 }
 
 /// Bytes read ahead from the files: shapes and rows near each other in a read share a fill.
@@ -93,7 +142,9 @@ impl ShpSource {
         if !dbf.is_file() {
             return Err(bad(format!("{} is missing", dbf.display())));
         }
-        let mut notes = Vec::new();
+        // Taken before anything is read, so a file written while it opens is seen as changed.
+        let stamps = [Stamp::of(path), Stamp::of(&dbf)];
+        let mut notes = crate::loss::Notes::new();
         let table = read_table(&dbf)?;
         let cpg = crate::dbf::read_cpg(path, &mut notes);
         let encoding = crate::dbf::encoding(cpg.as_deref(), table.ldid, &mut notes);
@@ -125,9 +176,13 @@ impl ShpSource {
         if table.rows != index.count {
             notes.push(format!("the .shp holds {} shapes and the .dbf {} rows; rows are matched by position", index.count, table.rows));
         }
+        let prj = if crs.is_none() { crate::raster::read_prj(path) } else { None };
+        // A system given or in a `.prj` (even one that can't be used, said on its own) isn't one
+        // RustGIS assumed, as for a Shapefile read whole.
+        let declared = crs.is_some() || prj.is_some();
         let reproject = match crs {
             Some(c) => Reproject::from_crs(c, &mut notes),
-            None => shp_reproject(crate::raster::read_prj(path).as_deref(), &mut notes)?,
+            None => shp_reproject(prj.as_deref(), &mut notes)?,
         };
         // The records' own boxes frame the layer, as the index holds them (rounded outward to f32);
         // with none (no records, or every shape null, empty or not a number) it has no extent,
@@ -155,8 +210,7 @@ impl ShpSource {
             // is said.
             if !zero && !(a_box && h0 <= x0 && h1 <= y0 && h2 >= x1 && h3 >= y1) {
                 notes.push(
-                    "the .shp header's bounding box doesn't hold its shapes, or isn't a box: the layer's extent is taken from the shapes"
-                        .into(),
+                    "the .shp header's bounding box doesn't hold its shapes, or isn't a box: the layer's extent is taken from the shapes",
                 );
             }
             Extent::new(f64::from(x0), f64::from(y0), f64::from(x1), f64::from(y1))
@@ -166,7 +220,7 @@ impl ShpSource {
         // holds): said, as the layer has no extent. A file of no records loses nothing by it;
         // shapes there but without a usable box are said below instead.
         if native.is_none() && index.count > 0 && index.unboxed == 0 && !zero {
-            notes.push("the .shp has no shapes to frame: its header's box isn't used, and the layer has no extent".into());
+            notes.push("the .shp has no shapes to frame: its header's box isn't used, and the layer has no extent");
         }
         // Records with no usable box, neither stored nor from their own points (a coordinate that
         // isn't a number or past f32's range, or a record that can't be read; a backwards stored
@@ -181,18 +235,17 @@ impl ShpSource {
             ));
         }
         let extent = native.map_or(Extent::EMPTY, |n| reproject.extent_to_lonlat(&n));
-        if reproject.is_lonlat()
-            && !extent.is_empty()
-            && (extent.min_x < -180.5 || extent.max_x > 180.5 || extent.min_y < -90.5 || extent.max_y > 90.5)
-        {
-            notes.push("coordinates are not longitude/latitude; RustGIS reads them as WGS 84 and they may draw out of place".into());
+        if reproject.is_lonlat() && extent.beyond_lonlat() {
+            let text = "coordinates are not longitude/latitude; RustGIS reads them as WGS 84 and they may draw out of place";
+            notes.push(if declared {
+                crate::loss::Note::plain(text)
+            } else {
+                crate::loss::Note::loss(crate::loss::LossCode::AssumedCrs, text)
+            });
         }
-        let fields = table
-            .columns
-            .iter()
-            .zip(read_names(&dbf, table.columns.len(), &encoding.decoder())?)
-            .map(|(c, n)| Field::new(n, c.out))
-            .collect();
+        let (names, not_utf8) = read_names(&dbf, table.columns.len(), &encoding)?;
+        notes.extend(crate::dbf::not_utf8_names_note(&not_utf8, encoding.name()));
+        let fields = table.columns.iter().zip(names).map(|(c, n)| Field::new(n, c.out)).collect();
         let mut info = SourceInfo {
             name: name.to_string(),
             format: "Shapefile",
@@ -211,7 +264,174 @@ impl ShpSource {
         if matches!(shape_type, 11 | 13 | 15 | 18 | 21 | 23 | 25 | 28) {
             info.drop_zm(Some(index.count));
         }
-        Ok(ShpSource { info, shp: path.to_path_buf(), dbf, index, table, encoding, reproject })
+        // Points too: each record's own type is read, whatever the header says.
+        let boxes = AtomicU8::new(BOXES_UNKNOWN);
+        Ok(ShpSource { info, shp: path.to_path_buf(), dbf, index, table, encoding, reproject, boxes, stamps })
+    }
+}
+
+/// How a request narrows a read of the file ([`ShpSource::narrowing`]), the same for a sampled
+/// read and a visit in chunks.
+struct Narrowing {
+    /// The request's box in the file's own system, when it is one (a box in another system is
+    /// read as if absent).
+    own: Option<Extent>,
+    /// A box over the whole plane in its own system with no extent beside it, which narrows
+    /// nothing: every record, those without a box too, as a whole read.
+    everywhere: bool,
+    /// A read of an area, in longitude/latitude or in the file's own system, which holds no
+    /// shape without geometry.
+    by_area: bool,
+}
+
+impl ShpSource {
+    fn narrowing(&self, req: &Request) -> Narrowing {
+        let own = self.reproject.own_box(req);
+        let everywhere = req.extent.is_none() && own == Some(super::whole_plane());
+        Narrowing { own, everywhere, by_area: req.extent.is_some() || (own.is_some() && !everywhere) }
+    }
+
+    /// A complete visit of a request's records, or of those numbered `numbered` (from 0, in
+    /// order), parsed and given a chunk at a time ([`FeatureSource::visit_request_chunks`],
+    /// [`FeatureSource::visit_ids_chunks`]). Only a whole read looks at the stored boxes.
+    fn visit_with(
+        &self,
+        req: &Request,
+        numbered: Option<&[u32]>,
+        bytes: usize,
+        visit: &mut dyn FnMut(Vec<Feature>) -> Result<()>,
+    ) -> Result<Batch> {
+        let encoding = self.encoding.decoder();
+        let mut chunks = super::chunk_memory::Chunker::new(bytes, visit)?;
+        let req = Request { limit: usize::MAX, ..*req };
+        let Narrowing { own, everywhere, by_area } = self.narrowing(&req);
+        let extent = self.reproject.request_box(&req).filter(|_| !everywhere);
+        if extent.is_some_and(|e| e.is_empty()) {
+            return Ok(Batch { complete: true, ..Batch::default() });
+        }
+        // Rounded outward, as the index keeps the records' boxes, so a box reaching the extent by
+        // less than an f32 step is still found.
+        let bounds = extent.map(|e| [f32_down(e.min_x), f32_down(e.min_y), f32_up(e.max_x), f32_up(e.max_y)]);
+        // As in `read`, an extent the file's system couldn't bound (#1925) visits every record.
+        let late = req.extent.is_some() && bounds.is_none();
+        // A whole read looks at whether the stored boxes hold their shapes, once.
+        let checking =
+            numbered.is_none() && req.extent.is_none() && (own.is_none() || everywhere) && self.boxes.load(Relaxed) == BOXES_UNKNOWN;
+        let mut missed = false;
+        // A record a whole read couldn't read this time had its box left unchecked: the check
+        // waits for a read that reads them all.
+        let mut unchecked = false;
+        let mut shp = Cursor::open(&self.shp)?;
+        let mut dbf = Cursor::open(&self.dbf)?;
+        let mut buf = Vec::new();
+        let mut row = vec![0u8; self.table.row_len];
+        let (mut skipped, mut unread_dates, mut null_text, mut boxed_off, mut not_utf8) = (0, Vec::new(), Vec::new(), 0u64, Vec::new());
+        let mut nonfinite = Vec::new();
+        let mut deleted = 0usize;
+        // Shapes whose coordinates aren't numbers given without geometry, and of them those under
+        // a box the index takes.
+        let (mut kept_no_number, mut kept_boxed) = (0usize, 0usize);
+        // The same directory, ordering, extent rules and read-only scan fallback as sampled
+        // reads, with no interaction row cap. The index visits records without materializing
+        // their directory or the complete feature collection in memory.
+        // Every record id fits u32. This format bound visits them all while keeping SQLite's
+        // LIMIT within its signed integer range on 64-bit hosts.
+        crate::progress::begin(self.info.count.and_then(|n| usize::try_from(n).ok()).unwrap_or(0));
+        let mut each = |i: u32, place: Place| -> Result<()> {
+            crate::progress::step(1)?;
+            // A shape whose coordinates aren't numbers: whether its stored box is one the index takes.
+            let mut no_number: Option<bool> = None;
+            if u64::from(place.len) > MAX_RECORD {
+                skipped += 1;
+                return Ok(());
+            }
+            buf.resize(place.len as usize, 0);
+            if shp.read_at(u64::from(place.offset), &mut buf).is_err() {
+                skipped += 1;
+                unchecked = true;
+                return Ok(());
+            }
+            let geometry = match parse_shape(&buf) {
+                // A coordinate that isn't a number (NaN or infinite) has no place: the record keeps
+                // its attributes without its geometry, as a whole read keeps it (#1985, #2032
+                // C2f), and is counted as the read gives it, or leaves it out of an area. One under
+                // a stored box the index takes ([`index::usable`]) is said with it, as the index
+                // framed it by that box; a backwards one it can't frame, and counts as unboxed.
+                Ok(Some(g)) if !g.is_finite() => {
+                    no_number = Some(index::usable(record_box(&buf, u64::from(place.len))));
+                    None
+                }
+                Ok(Some(g)) => {
+                    // A box the index took as stored (one in order) that misses part of the shape.
+                    if checking && !missed {
+                        let stored = record_box(&buf, u64::from(place.len));
+                        missed = index::usable(stored) && !holds(stored, &g.extent());
+                    }
+                    match self.reproject.place(g, &req) {
+                        Some(placed) => Some(placed),
+                        None => {
+                            skipped += 1;
+                            return Ok(());
+                        }
+                    }
+                }
+                Ok(None) => None,
+                Err(()) => {
+                    skipped += 1;
+                    return Ok(());
+                }
+            };
+            // As in `read`, the shape itself is checked.
+            // As a read by area, its box in the file's own system included, gives no rows
+            // without a shape.
+            if geometry.as_ref().map_or(by_area, |g| !g.inside) {
+                boxed_off += u64::from(no_number == Some(true));
+                return Ok(());
+            }
+            let geometry = geometry.map(|p| p.geometry);
+            let attrs = if u64::from(i) < self.table.rows {
+                let at = self.table.header_len + u64::from(i) * self.table.row_len as u64;
+                if dbf.read_at(at, &mut row).is_err() {
+                    skipped += 1;
+                    return Ok(());
+                }
+                // A deleted row: its shape is left out too, and counted.
+                if row.first() == Some(&b'*') {
+                    deleted += 1;
+                    return Ok(());
+                }
+                self.table.values(&row, &encoding, &self.encoding, &mut unread_dates, &mut null_text, &mut not_utf8, &mut nonfinite)
+            } else {
+                vec![Value::Null; self.table.columns.len()]
+            };
+            kept_no_number += usize::from(no_number.is_some());
+            kept_boxed += usize::from(no_number == Some(true));
+            chunks.push(Feature { id: u64::from(i) + 1, geometry, attrs })
+        };
+        let (matched, complete) = match numbered {
+            Some(numbers) => self.index.visit_numbered(numbers, &mut each)?,
+            None => self.index.visit_complete(bounds, &mut each)?,
+        };
+        chunks.flush()?;
+        if checking && complete && (missed || !unchecked) {
+            self.boxes.store(if missed { BOXES_DONT } else { BOXES_HOLD }, Relaxed);
+        }
+        Ok(Batch {
+            features: Vec::new(),
+            matched,
+            complete,
+            skipped,
+            unread_dates,
+            rounded_dates: Vec::new(),
+            null_text,
+            notes: boxed_off_note(boxed_off, false, late)
+                .into_iter()
+                .chain(kept_no_number_note(kept_no_number, kept_boxed, false))
+                .chain(deleted_note(deleted, false).map(crate::loss::Note::from))
+                .chain(nonfinite_note(&self.info.fields, &nonfinite, false))
+                .collect(),
+            not_utf8,
+        })
     }
 }
 
@@ -220,12 +440,26 @@ impl FeatureSource for ShpSource {
         &self.info
     }
 
+    fn reads_own_box(&self) -> bool {
+        true
+    }
+
+    /// Its own system, in which it gives its features as the file holds them.
+    fn coord_crs(&self) -> crate::raster::Crs {
+        self.reproject.crs()
+    }
+
+    /// The code page its text is read in.
+    fn text_encoding(&self) -> &'static str {
+        self.encoding.name()
+    }
+
     /// Samples indexed records, falling back to geometry matches when the native view is refused.
     /// The fallback counts records and checks Cancel before reading each one.
     fn read(&self, req: &Request) -> Result<Batch> {
         let encoding = self.encoding.decoder();
         let limit = clamp_limit(req.limit);
-        let extent = req.extent.and_then(|e| self.reproject.extent_from_lonlat(&e));
+        let extent = self.reproject.request_box(req);
         // Keep indexed zero-limit counts; a refused view has no cheap candidate count.
         if limit == 0 && req.extent.is_some() && extent.is_none() {
             return Err(super::unbounded_count());
@@ -239,11 +473,17 @@ impl FeatureSource for ShpSource {
         let mut buf = Vec::new();
         let mut row = vec![0u8; self.table.row_len];
         let mut features = Vec::new();
-        let (mut skipped, mut unread_dates, mut null_text) = (0, Vec::new(), Vec::new());
+        let (mut skipped, mut unread_dates, mut null_text, mut boxed_off, mut not_utf8) = (0, Vec::new(), Vec::new(), 0u64, Vec::new());
+        let mut nonfinite = Vec::new();
+        let mut deleted = 0usize;
+        // Shapes whose coordinates aren't numbers given without geometry, and of them those under
+        // a box the index takes.
+        let (mut kept_no_number, mut kept_boxed) = (0usize, 0usize);
         // An extent the file's system couldn't bound (#1925) has no boxes for the index to sample
         // by: every record is visited, tested, and the matches sampled as they come.
         let late = req.extent.is_some() && bounds.is_none();
         let mut sample = super::Sampler::new(limit);
+        let Narrowing { everywhere, by_area, .. } = self.narrowing(req);
         if late {
             crate::progress::begin(self.info.count.and_then(|n| usize::try_from(n).ok()).unwrap_or(0));
         }
@@ -251,6 +491,8 @@ impl FeatureSource for ShpSource {
             if late {
                 crate::progress::step(1)?;
             }
+            // A shape whose coordinates aren't numbers: whether its stored box is one the index takes.
+            let mut no_number: Option<bool> = None;
             if u64::from(place.len) > MAX_RECORD {
                 skipped += 1;
                 return Ok(());
@@ -261,14 +503,17 @@ impl FeatureSource for ShpSource {
                 return Ok(());
             }
             let geometry = match parse_shape(&buf) {
-                // A coordinate that isn't a number (NaN or infinite) has no place: the record is
-                // left out and counted, as one that can't be converted (#1985).
+                // A coordinate that isn't a number (NaN or infinite) has no place: the record keeps
+                // its attributes without its geometry, as a whole read keeps it (#1985, #2032
+                // C2f), and is counted as the read gives it, or leaves it out of an area. One under
+                // a stored box the index takes ([`index::usable`]) is said with it, as the index
+                // framed it by that box; a backwards one it can't frame, and counts as unboxed.
                 Ok(Some(g)) if !g.is_finite() => {
-                    skipped += 1;
-                    return Ok(());
+                    no_number = Some(index::usable(record_box(&buf, u64::from(place.len))));
+                    None
                 }
-                Ok(Some(g)) => match self.reproject.geometry(g) {
-                    Some(g) => Some(g),
+                Ok(Some(g)) => match self.reproject.place(g, req) {
+                    Some(placed) => Some(placed),
                     None => {
                         skipped += 1;
                         return Ok(());
@@ -282,23 +527,26 @@ impl FeatureSource for ShpSource {
             };
             // The index's boxes are rounded outward to f32, so it can match a shape just outside. A
             // shape without geometry doesn't match an extent, bounded natively or not.
-            if geometry.as_ref().map_or(req.extent.is_some(), |g| !in_request(g, req)) {
+            if geometry.as_ref().map_or(by_area, |g| !g.inside) {
+                boxed_off += u64::from(no_number == Some(true));
                 return Ok(());
             }
+            let geometry = geometry.map(|p| p.geometry);
             let attrs = if u64::from(i) < self.table.rows {
                 let at = self.table.header_len + u64::from(i) * self.table.row_len as u64;
                 if dbf.read_at(at, &mut row).is_err() {
                     skipped += 1;
                     return Ok(());
                 }
-                // A deleted row: its shape is left out too.
+                // A deleted row: its shape is left out too, and counted.
                 if row.first() == Some(&b'*') {
+                    deleted += 1;
                     return Ok(());
                 }
                 if late && !sample.wants() {
                     return Ok(());
                 }
-                self.table.values(&row, &encoding, &mut unread_dates, &mut null_text)
+                self.table.values(&row, &encoding, &self.encoding, &mut unread_dates, &mut null_text, &mut not_utf8, &mut nonfinite)
             } else {
                 if late && !sample.wants() {
                     return Ok(());
@@ -306,9 +554,12 @@ impl FeatureSource for ShpSource {
                 vec![Value::Null; self.table.columns.len()]
             };
             let f = Feature { id: u64::from(i) + 1, geometry, attrs };
+            // A late read is one by area, which gives no feature without geometry.
             if late {
                 sample.keep(f)
             } else {
+                kept_no_number += usize::from(no_number.is_some());
+                kept_boxed += usize::from(no_number == Some(true));
                 features.push(f)
             }
             Ok(())
@@ -318,98 +569,137 @@ impl FeatureSource for ShpSource {
             features = std::mem::take(&mut sample.items);
             (sample.seen(), sample.complete())
         } else {
-            self.index.visit(bounds, limit, &mut each)?
+            // A box over the whole plane narrows nothing: every record, those without a usable
+            // box too, as `visit_with` reads them.
+            self.index.visit(bounds.filter(|_| !everywhere), limit, &mut each)?
         };
-        Ok(Batch { features, matched, complete, skipped, unread_dates, rounded_dates: Vec::new(), null_text, notes: Vec::new() })
-    }
-    fn streams_chunks(&self) -> bool {
-        true
-    }
-    /// Visits located shapes in a spatial request; geometry-less rows belong only to whole reads.
-    /// Counts scanned records and checks Cancel before filtering them.
-    fn visit_chunks(&self, extent: Option<Extent>, bytes: usize, visit: &mut dyn FnMut(Vec<Feature>) -> Result<()>) -> Result<Batch> {
-        let encoding = self.encoding.decoder();
-        let mut chunks = super::chunk_memory::Chunker::new(bytes, visit)?;
-        let req = Request { extent, limit: usize::MAX };
-        let extent = extent.and_then(|e| self.reproject.extent_from_lonlat(&e));
-        if extent.is_some_and(|e| e.is_empty()) {
-            return Ok(Batch { complete: true, ..Batch::default() });
-        }
-        let bounds = extent.map(|e| [e.min_x as f32, e.min_y as f32, e.max_x as f32, e.max_y as f32]);
-        let mut shp = Cursor::open(&self.shp)?;
-        let mut dbf = Cursor::open(&self.dbf)?;
-        let mut buf = Vec::new();
-        let mut row = vec![0u8; self.table.row_len];
-        let (mut skipped, mut unread_dates, mut null_text) = (0, Vec::new(), Vec::new());
-        // The same directory, ordering, extent rules and read-only scan fallback as sampled
-        // reads, with no interaction row cap. The index visits records without materializing
-        // their directory or the complete feature collection in memory.
-        // Every record id fits u32. This format bound visits them all while keeping SQLite's
-        // LIMIT within its signed integer range on 64-bit hosts.
-        crate::progress::begin(self.info.count.and_then(|n| usize::try_from(n).ok()).unwrap_or(0));
-        let (matched, complete) = self.index.visit_complete(bounds, |i, place| {
-            crate::progress::step(1)?;
-            if u64::from(place.len) > MAX_RECORD {
-                skipped += 1;
-                return Ok(());
-            }
-            buf.resize(place.len as usize, 0);
-            if shp.read_at(u64::from(place.offset), &mut buf).is_err() {
-                skipped += 1;
-                return Ok(());
-            }
-            let geometry = match parse_shape(&buf) {
-                // A coordinate that isn't a number (NaN or infinite) has no place: the record is
-                // left out and counted, as one that can't be converted (#1985).
-                Ok(Some(g)) if !g.is_finite() => {
-                    skipped += 1;
-                    return Ok(());
-                }
-                Ok(Some(g)) => match self.reproject.geometry(g) {
-                    Some(g) => Some(g),
-                    None => {
-                        skipped += 1;
-                        return Ok(());
-                    }
-                },
-                Ok(None) => None,
-                Err(()) => {
-                    skipped += 1;
-                    return Ok(());
-                }
-            };
-            // As in `read`, the shape itself is checked.
-            if geometry.as_ref().map_or(req.extent.is_some(), |g| !in_request(g, &req)) {
-                return Ok(());
-            }
-            let attrs = if u64::from(i) < self.table.rows {
-                let at = self.table.header_len + u64::from(i) * self.table.row_len as u64;
-                if dbf.read_at(at, &mut row).is_err() {
-                    skipped += 1;
-                    return Ok(());
-                }
-                // A deleted row: its shape is left out too.
-                if row.first() == Some(&b'*') {
-                    return Ok(());
-                }
-                self.table.values(&row, &encoding, &mut unread_dates, &mut null_text)
-            } else {
-                vec![Value::Null; self.table.columns.len()]
-            };
-            chunks.push(Feature { id: u64::from(i) + 1, geometry, attrs })
-        })?;
-        chunks.flush()?;
         Ok(Batch {
-            features: Vec::new(),
+            features,
             matched,
             complete,
             skipped,
             unread_dates,
             rounded_dates: Vec::new(),
             null_text,
-            notes: Vec::new(),
+            // A sampled read visits only some of the matches, so its count is of those; a late one
+            // visits the whole layer, so its count is of the layer.
+            notes: boxed_off_note(boxed_off, !late && !complete, late)
+                .into_iter()
+                .chain(kept_no_number_note(kept_no_number, kept_boxed, !late && !complete))
+                .chain(deleted_note(deleted, !late && !complete).map(crate::loss::Note::from))
+                // The values a late read decodes are of the records its sample keeps (geometry checks
+                // aside), so its count is of a sample whenever the sample isn't the whole layer.
+                .chain(nonfinite_note(&self.info.fields, &nonfinite, !complete))
+                .collect(),
+            not_utf8,
         })
     }
+    fn streams_chunks(&self) -> bool {
+        true
+    }
+    /// Once a whole read has found every stored box holding its shape, and the index placed every
+    /// record (those without a usable box are left out of reads by area, said when the file is
+    /// opened). Until then, and for a file whose boxes miss their shapes, reads by area may leave
+    /// shapes out.
+    fn finds_all_by_area(&self) -> bool {
+        self.index.unboxed == 0 && self.boxes.load(Relaxed) == BOXES_HOLD
+    }
+    /// Both files opened as a read opens them, so one gone gives a read's error, then their
+    /// versions ([`Stamp`]) compared with those at opening.
+    fn same_as_opened(&self) -> Result<bool> {
+        drop(crate::provenance::open(&self.shp)?);
+        drop(crate::provenance::open(&self.dbf)?);
+        let now = [Stamp::of(&self.shp), Stamp::of(&self.dbf)];
+        Ok(self.stamps.iter().all(Option::is_some) && now == self.stamps)
+    }
+    /// Visits located shapes in a spatial request; geometry-less rows belong only to whole reads.
+    /// Counts scanned records and checks Cancel before filtering them.
+    fn visit_chunks(&self, extent: Option<Extent>, bytes: usize, visit: &mut dyn FnMut(Vec<Feature>) -> Result<()>) -> Result<Batch> {
+        self.visit_request_chunks(&Request { extent, limit: usize::MAX, own: None }, bytes, visit)
+    }
+    /// As [`FeatureSource::visit_chunks`], narrowed by the request's box in the file's own system
+    /// when it gives one ([`Request::own`]), and each shape's own box tested against it.
+    fn visit_request_chunks(&self, req: &Request, bytes: usize, visit: &mut dyn FnMut(Vec<Feature>) -> Result<()>) -> Result<Batch> {
+        self.visit_with(req, None, bytes, visit)
+    }
+    fn visits_ids(&self) -> bool {
+        true
+    }
+    /// The records whose features have these ids (record numbers from 1), in file order.
+    fn visit_ids_chunks(&self, ids: &[u64], bytes: usize, visit: &mut dyn FnMut(Vec<Feature>) -> Result<()>) -> Result<Batch> {
+        let numbers: Vec<u32> = ids.iter().filter_map(|id| id.checked_sub(1).and_then(|n| u32::try_from(n).ok())).collect();
+        self.visit_with(&Request { extent: None, limit: usize::MAX, own: None }, Some(&numbers), bytes, visit)
+    }
+}
+
+/// Says how many shapes with a coordinate that isn't a number a read by area left out (a shape
+/// without geometry is in no area) while their stored box is one the index takes (finite and in
+/// order, [`index::usable`]): [`record_box`] doesn't read the points, so the layer's extent and
+/// its index still take in those boxes, and the area seemed to hold them. A read that gives them
+/// says them with [`kept_no_number_note`]. A backwards stored box over such a point isn't counted
+/// here: the index can't frame it from the points, so it's left out of the extent and counted with
+/// the shapes that have no usable box. A `sampled` read visited only some of the matches, so its
+/// count is of the shapes it read, not of the layer. A `late` read (an area the layer's system
+/// couldn't bound, #1925) visited every record and can't place a NaN shape's stored box in the
+/// area, so its count is of the whole layer, and says so.
+fn boxed_off_note(n: u64, sampled: bool, late: bool) -> Vec<crate::loss::Note> {
+    if n == 0 {
+        return Vec::new();
+    }
+    let what = if sampled {
+        format!("{n} of the shapes read (a sample of the layer, which may hold more)")
+    } else if late {
+        format!("{n} shape(s) in the layer (a count of the whole layer, as the area couldn't be placed in its coordinates)")
+    } else {
+        format!("{n} shape(s)")
+    };
+    vec![crate::loss::Note::loss(
+        crate::loss::LossCode::DroppedFeature,
+        format!(
+            "{what} have a coordinate that isn't a number under a bounding box that is one: they have no geometry, so the read leaves them out, but the layer's extent and its index still take in their stored boxes"
+        ),
+    )]
+}
+
+/// Says how many shapes with a coordinate that isn't a number a read gave without geometry,
+/// keeping their attributes, in the words a whole read says it with
+/// ([`crate::io`]'s Shapefile reader), and of them how many lie under a stored box the index
+/// takes (`boxed`, [`boxed_off_note`]); of those read when the read is `sampled`.
+fn kept_no_number_note(n: usize, boxed: usize, sampled: bool) -> Option<crate::loss::Note> {
+    let what = match n {
+        0 => return None,
+        n if sampled => format!("{n} of the shapes read (a sample of the layer, which may hold more)"),
+        n => format!("{n} shape(s)"),
+    };
+    Some(crate::loss::Note::loss(
+        crate::loss::LossCode::DroppedGeometry,
+        format!(
+            "{what} have a coordinate that isn't a number (NaN or infinite): their features are kept without geometry{}",
+            match boxed {
+                0 => String::new(),
+                b if b == n => ", but the layer's extent and its index still take in their stored boxes".to_string(),
+                b => format!(", but the layer's extent and its index still take in the stored boxes of {b} of them"),
+            }
+        ),
+    ))
+}
+
+/// The numbers in the `.dbf` that aren't finite, read as empty ([`crate::io::nonfinite_note`]); a
+/// `sampled` read counts only the records it read, and says so, as [`deleted_note`] does.
+fn nonfinite_note(fields: &[crate::Field], counts: &[usize], sampled: bool) -> Option<crate::loss::Note> {
+    let note = crate::io::nonfinite_note(fields, counts)?;
+    Some(if sampled { note.map_text(|t| format!("in the records read (a sample of the layer, which may hold more), {t}")) } else { note })
+}
+
+/// The note for `n` records marked deleted in the `.dbf`, left out with their shapes; of those
+/// read when the read is `sampled`.
+fn deleted_note(n: usize, sampled: bool) -> Option<String> {
+    if sampled && n > 0 {
+        return Some(format!(
+            "{n} of the records read (a sample of the layer, which may hold more) are marked deleted in the .dbf: they're left out, with their shapes"
+        ));
+    }
+    crate::io::deleted_records_text(n, true)
 }
 
 /// A file read at offsets, through a buffer that a nearby offset reuses.
@@ -462,6 +752,12 @@ fn le_f64(b: &[u8], at: usize) -> Option<f64> {
 /// counts say, or a line or polygon whose parts' starts don't fit its points ([`parse_shape`]'s
 /// rules, so a record it won't read frames nothing), isn't a box. `c` holds a line's or polygon's
 /// whole array of parts' starts where the record has room for it.
+///
+/// The points themselves aren't read: a line, polygon or multipoint with a stored box in order over
+/// a point that isn't a number keeps that box here, though a read leaves the shape out, counts it
+/// and says so ([`boxed_off_note`]). A backwards one stays backwards, as the index can't frame it
+/// from points that don't read, so it's counted as having no usable box instead. Telling it apart here would mean reading every record's points to
+/// build the index, for files (#1985's) with such shapes by the thousand.
 fn record_box(c: &[u8], len: u64) -> [f32; 4] {
     const NONE: [f32; 4] = [f32::NAN; 4];
     const NOT_A_BOX: [f32; 4] = [f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY];
@@ -634,14 +930,18 @@ fn read_table(path: &Path) -> Result<Table> {
 
 impl Table {
     /// A row's values (after its deletion flag), counting in `unread_dates` the dates that
-    /// aren't ones ([`Batch::unread_dates`]) and in `null_text` the text `<Null>` read as null
-    /// ([`Batch::null_text`]).
+    /// aren't ones ([`Batch::unread_dates`]), in `null_text` the text `<Null>` read as null
+    /// ([`Batch::null_text`]) and in `not_utf8` the text that isn't valid in `declared`, the
+    /// encoding `decoder` reads ([`Batch::not_utf8`]).
     fn values(
         &self,
         row: &[u8],
-        encoding: &dyn shapefile::dbase::Encoding,
+        decoder: &dyn shapefile::dbase::Encoding,
+        declared: &crate::dbf::DbfEncoding,
         unread_dates: &mut Vec<usize>,
         null_text: &mut Vec<usize>,
+        not_utf8: &mut Vec<usize>,
+        nonfinite: &mut Vec<usize>,
     ) -> Vec<Value> {
         let mut out = Vec::with_capacity(self.columns.len());
         for (k, c) in self.columns.iter().enumerate() {
@@ -658,11 +958,18 @@ impl Table {
                     })
                     .map_or(Value::Null, Value::Date)
             } else {
-                let v = value(c, b, encoding);
+                let v = value(c, b, decoder);
                 if c.ty == b'C' && matches!(&v, Value::Text(t) if Value::is_null_marker(t)) {
                     super::null_text_at(null_text, k);
                     Value::Null
                 } else {
+                    // Counted on the bytes: U+FFFD in the text read can also be what the file holds.
+                    if matches!(v, Value::Text(_)) && declared.malformed(padded(b)) {
+                        super::not_utf8_at(not_utf8, k);
+                    }
+                    if matches!(v, Value::Null) && not_finite(c, b) {
+                        super::unread_dates_by(nonfinite, k, 1);
+                    }
                     v
                 }
             });
@@ -671,20 +978,26 @@ impl Table {
     }
 }
 
-/// The `.dbf`'s column names, in order (read again: the layout above keeps only offsets).
-fn read_names(path: &Path, n: usize, encoding: &dyn shapefile::dbase::Encoding) -> Result<Vec<String>> {
+/// The `.dbf`'s column names, in order (read again: the layout above keeps only offsets), and the
+/// columns (from 1) whose names aren't valid in its `encoding` ([`crate::dbf::not_utf8_names_note`]).
+fn read_names(path: &Path, n: usize, encoding: &crate::dbf::DbfEncoding) -> Result<(Vec<String>, Vec<usize>)> {
+    let decoder = encoding.decoder();
     let mut f = BufReader::new(crate::provenance::open(path)?);
     f.seek(SeekFrom::Start(32))?;
     let mut out = Vec::with_capacity(n);
+    let mut not_utf8 = Vec::new();
     let mut d = [0u8; 32];
     for _ in 0..n {
         f.read_exact(&mut d)?;
         let name = d.get(..11).unwrap_or(&[]);
         let end = name.iter().position(|b| *b == 0).unwrap_or(name.len());
         let name = name.get(..end).unwrap_or(&[]);
-        out.push(encoding.decode(name).unwrap_or_else(|_| String::from_utf8_lossy(name)).trim().to_string());
+        if encoding.malformed(name) {
+            not_utf8.push(out.len() + 1);
+        }
+        out.push(shapefile::dbase::Encoding::decode(&decoder, name).unwrap_or_else(|_| String::from_utf8_lossy(name)).trim().to_string());
     }
-    Ok(out)
+    Ok((out, not_utf8))
 }
 
 /// A text field's bytes up to the first NUL, without the padding after them: spaces before the
@@ -700,6 +1013,16 @@ fn trimmed(b: &[u8]) -> &[u8] {
     let start = b.iter().position(|c| *c != b' ').unwrap_or(b.len());
     let end = b.iter().rposition(|c| *c != b' ').map_or(start, |e| e + 1);
     b.get(start..end).unwrap_or(&[])
+}
+
+/// Whether a numeric `.dbf` value holds a number that isn't finite (nan or inf), which [`value`]
+/// reads as empty; a blank one doesn't.
+fn not_finite(c: &Column, b: &[u8]) -> bool {
+    match c.ty {
+        b'N' | b'F' => std::str::from_utf8(trimmed(b)).ok().and_then(|t| t.parse::<f64>().ok()).is_some_and(|v| !v.is_finite()),
+        b'O' | b'Y' => b.get(..8).and_then(|v| v.try_into().ok()).map(f64::from_le_bytes).is_some_and(|v| !v.is_finite()),
+        _ => false,
+    }
 }
 
 /// One `.dbf` value, as a Shapefile read whole gives it (blank and unreadable values are null;
@@ -742,7 +1065,9 @@ fn value(c: &Column, b: &[u8], encoding: &dyn shapefile::dbase::Encoding) -> Val
             Some(b'0' | b'F' | b'f' | b'N' | b'n') => Value::Bool(false),
             _ => Value::Null,
         },
-        b'D' => crate::dbf::date(b).ok().flatten().map_or(Value::Null, Value::Date),
+        // Dates are read, and those that aren't ones counted, by `Table::values`, which never
+        // passes a date column here.
+        b'D' => Value::Null,
         // Memos (in a `.dbt` beside the file), date-times and binary fields aren't read.
         b'M' | b'T' | b'@' | b'B' | b'G' | b'P' => Value::Null,
         _ => {
@@ -754,7 +1079,7 @@ fn value(c: &Column, b: &[u8], encoding: &dyn shapefile::dbase::Encoding) -> Val
 
 /// The coordinate system in a `.prj`, with what couldn't be understood said in the notes. Another
 /// body's system that can't be read is an error, as when the file is read whole.
-fn shp_reproject(prj: Option<&str>, notes: &mut Vec<String>) -> Result<Reproject> {
+fn shp_reproject(prj: Option<&str>, notes: &mut crate::loss::Notes) -> Result<Reproject> {
     use crate::raster::planetary;
     let crs = match prj.map(|p| (p, crate::raster::wkt::read_wkt(p))) {
         None => crate::raster::Crs::LonLat,
@@ -768,7 +1093,10 @@ fn shp_reproject(prj: Option<&str>, notes: &mut Vec<String>) -> Result<Reproject
             if let Some(refused) = planetary::refused_wkt(p, &e) {
                 return Err(DataError::Format(format!("the .prj file: {refused}")));
             }
-            notes.push(format!("the .prj file: {e}; coordinates are read as longitude/latitude"));
+            notes.push(crate::loss::Note::loss(
+                crate::loss::LossCode::AssumedCrs,
+                format!("the .prj file: {e}; coordinates are read as longitude/latitude"),
+            ));
             crate::raster::Crs::LonLat
         }
     };

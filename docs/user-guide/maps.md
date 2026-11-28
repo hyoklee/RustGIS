@@ -14,9 +14,28 @@ Europe, Africa, Americas and East Asia), and **Locate**: **By Coordinates…** p
 (X) and latitude (Y), each in decimal degrees or degrees, minutes and seconds (`-74.006` or
 `74°0'22"W`; `40.7128` or `40°42'46"N`; an N or S in the longitude is refused, not swapped), or on
 the Earth's map to a UTM or MGRS grid reference in place of both (`18north 583959 4507351`,
-`18TWL8395907350`). `map.goToXY` takes the same: `lon` and `lat` as numbers or text, or a
-`position` read as the search box reads it, latitude first; two bare numbers there are said back
-as the latitude and longitude they were read as. A reference that names no place says why; an
+`18TWL8395907350`). On a flat map of the Earth, **Coordinates in** also offers the map's own
+system and each layer's projected system: X and Y are then an easting and a northing there,
+starting at the map's center. The position box (and the search box) also reads an easting and a
+northing followed by their system, as the right-click menu copies them in map coordinates
+(`2600000 mE  1200000 mN  EPSG:2056`, `2600000 1200000 EPSG:2056`; the system as a code, `Web
+Mercator`, a projection preset, or `map` for the map's own). A system in degrees is refused there,
+as degrees go without a system, latitude first, and so are numbers that read as degrees typed
+before a projected system with no unit written (`46.95 7.44 EPSG:2056`); with a unit written
+after each number they are the system's. A layer in a projection of the Earth names
+no place on another body's map, nor does another body's projection on the Earth's map (or on a
+third body's: Mars's on the Moon's), and the dialog doesn't offer one. X and Y are an easting and a
+northing: a system counted west or south, or northing first, is refused (and not offered in the
+dialog), and a raster layer gives the system its pixels are in (one with no
+pixels loaded, still opening or unreadable, is refused). A unit written (`m`, `ft`, `ftUS`)
+must be the system's: feet in a system of metres are refused, not read as metres; the search
+box then says why, and `map.search` returns the reason as `positionError`. On another body's map, a
+system named by a code is the Earth's and is refused. `map.goToXY` takes the same: `lon` and `lat` as numbers or
+text, or `x` and `y` with `crs` (`"map"`, a layer's name for the system it was read in, or a
+code such as `EPSG:2056`; a layer named like a code means the layer), or a `position` read as the search box reads it, latitude first; two
+bare numbers there are said back as the latitude and longitude they were read as. A place a
+system's formulas don't reach (one that doesn't project back to the same easting and northing)
+is refused. A reference that names no place says why; an
 MGRS reference coarser than a meter (`18TWL`) goes to the center of its square and says so.
 **By Place or Address…** finds a place or address with a geocoder.
 **New Bookmark…**
@@ -52,7 +71,9 @@ view to it, and says so.
 **Rotating and tilting the map.** Drag with the right mouse button, or hold ++ctrl++ and drag
 with the Pan tool, to turn the map about the centre of the view (to the right turns it clockwise)
 and to tilt it (up tilts it further), as in MapLibre; or hold ++shift++ and press ++arrow-left++ or ++arrow-right++ to turn it, ++arrow-up++ or ++arrow-down++
-to tilt it. The north arrow turns with the map to point north and leans back as it tilts; click
+to tilt it (after a click or a scroll in the
+[attribute table](analysis.md#the-attribute-table), the arrow keys move between its cells
+instead). The north arrow turns with the map to point north and leans back as it tilts; click
 it to face north and look straight down again. The bearing (the compass direction the top of the
 view faces, in degrees clockwise from north) and the pitch (the tilt from looking straight down,
 0 to 85 degrees) work as in MapLibre. They are saved with the project, its bookmarks and bookmark
@@ -60,17 +81,18 @@ files, and exported maps are drawn turned and tilted. A tilted map keeps the sca
 of the view: nearer ground is larger, farther ground smaller and drawn coarser, fading into fog
 and, past about 72 degrees, a sky above the horizon. Labels stay upright, and those too far away
 to read are left out. Point markers stand upright, facing you, as MapLibre's circles do, smaller
-with distance (aggregated, masked, blended or diagrammed point layers, and layers of more than 50,000 points,
-keep their markers on the ground). Extruded layers (Style › Extrusion) stand up in perspective on a tilted
-map, as in MapLibre: walls lit by the way they face and darker toward their foot, roofs at their
-height, with the labels of extruded features on their roofs. While a tilted map moves, the
-picture drawn last is laid over the ground and the extrusions and markers are moved with it, and the map is
-drawn again once it settles. `map.setBearing` sets the bearing (`{"bearing": 90}`
-puts east at the top; `{"by": 15}` turns it further), `map.setPitch` the pitch (`{"pitch": 60}`,
-or `{"by": 10}`), `map.resetNorth` faces north and looks straight down, and `map.goToXY` takes a
-`bearing` and a `pitch` too. Page layout map frames take their own bearing and pitch (see
-[Layouts](layouts.md)), and the globe turns and tilts the same way: tilted, its camera swings
-back about the centre of view, so the horizon comes into sight past the curve of the Earth.
+with distance and fading into the fog, image markers too (aggregated, masked, blended or diagrammed
+point layers, and layers of more than 50,000 points, keep their markers on the ground). Extruded
+layers (Style › Extrusion) stand up in perspective on a tilted map, as in MapLibre: walls lit by the
+way they face and darker toward their foot, roofs at their height, with the labels of extruded
+features on their roofs. While a tilted map moves, the picture drawn last is laid over the ground
+and the extrusions and markers are moved with it, and the map is drawn again once it settles.
+`map.setBearing` sets the bearing (`{"bearing": 90}` puts east at the top; `{"by": 15}` turns it
+further), `map.setPitch` the pitch (`{"pitch": 60}`, or `{"by": 10}`), `map.resetNorth` faces north
+and looks straight down, and `map.goToXY` takes a `bearing` and a `pitch` too. Page layout map
+frames take their own bearing and pitch (see [Layouts](layouts.md)), and the globe turns and tilts
+the same way: tilted, its camera swings back about the centre of view, so the horizon comes into
+sight past the curve of the Earth.
 
 <figure markdown="span">
   ![Countries extruded by population on a map tilted 55° and turned 20°, lit and shaded, with labels on their roofs](https://assets.rustgis.app/images/extrusion.webp)
@@ -103,10 +125,15 @@ base. `"extent": [xmin, ymin, xmax, ymax]` gives another box, in the map's units
 metres, at least 10 a side, not all within ±180 by ±90; needed over elevation tiles, which have no extent of their own; a box
 in degrees, off the world or off the DEM is refused, and the result gives the box cut to as
 numbers, or `"layer"` while the DEM's data isn't read); `"depth"` puts the base
-that many metres below the lowest ground in the box (ground with no height, drawn at 0, counts as 0; default half the box's relief, at least
+that many metres below the lowest ground in the box (ground with no height, drawn at 0, counts as 0, and a notice says how much of the box has none; default half the box's relief, at least
 100 m; both are stretched by the exaggeration), and `"walls": "#RRGGBB"` colours the walls
 (default `#C8B89A`, a sandy brown). The walls are lit by the way they face the light, as extruded
-walls are, darker toward their foot, and outlined. Left out, the block stays as it was;
+walls are, darker toward their foot, and outlined. Left out, the block stays as it was, and
+a `"block"` object changes only the keys it gives: keys left out stay as they were, and `null` puts one back to its
+default (`"extent": null` the DEM's extent, `"depth": null` half the relief, `"walls": null` `#C8B89A` with no layer,
+`"water": null` or `false` no water in the walls, `"shape": null` a box, `"radius": null` the circle's largest);
+the block's `"water"` is given whole (`{depth, field}`) each time: `{"water": {"depth": 5}}` replaces a water that had a field.
+Without a block, the keys left out take the defaults, and `"block": true` keeps a block as it is, or draws one with them;
 `"block": false` takes it off. It shows in the settled view and in exported maps (over elevation tiles, the walls once the
 box's tiles are read); while the map
 moves the ground is drawn whole, and labels, markers and extruded features outside the box still
@@ -126,11 +153,78 @@ perspective, as a geologic block diagram shows its rock units: a hatch's angle i
 horizontal (0° gives bedding lines), and a pattern is as big on the wall as on the ground at the
 view's centre (a reference scale grows it as it does on the ground). A pattern too fine to draw
 on a wall shows as its colour mixed over the fill. Gradient and shapeburst fills aren't drawn on
-walls. The layer may be hidden, so the walls can show geology while the ground shows soils. It
+walls, and a notice says how many of the layer's polygons along them show without theirs. The layer may be hidden, so the walls can show geology while the ground shows soils. It
 must be a polygon layer that holds all its
 features (not one read a view at a time), with a name of its own; it follows the layer's renames,
 and when it is removed, or a project opens without it, the walls are `color` (said) until a
 polygon layer of that name comes back. A plain `"walls": "#RRGGBB"` takes the layer off.
+`{"walls": {"layer": "Geology"}}` keeps the walls' colour, `{"walls": {"color": "#806040"}}` keeps the layer, and
+`{"walls": {"layer": null}}` takes the layer off and keeps the colour.
+
+`"shape": "circle"` cuts a round block: the largest circle inside the box (the DEM's extent or
+`"extent"`), centred in it, or a smaller one with `"radius"` (map units; one larger than the
+box's circle takes the box's). It reads the same at any bearing, which suits a figure that
+turns or an orbit. Only the ground inside the circle is drawn and sets the base, and the wall
+runs round its near half, with everything a box's walls have: colour, a walls layer's units and
+their patterns (which run on round the wall), light and fog. `"shape": "box"` (the default)
+takes it back to the box. A block kept from before stays round when another key changes, its radius too.
+
+`"shape": {"layer": "Bacias", "where": "nome = 'Rio Doce'"}` cuts the block to a study area: the
+polygons of a polygon layer that the expression picks (written as a definition query, among the
+rows the layer's own definition query keeps; all of them without `"where"`). Only the ground
+inside them is drawn and sets the base, the block's box is the one round them (so
+no `"extent"`), and it works over elevation tiles too. The walls stand along the outline where
+it faces you, a concave outline's hidden where nearer ground or walls stand in front of them,
+with everything a box's walls have; a wall's corner is outlined where the outline turns by more
+than 45°. A `"where"` that picks no polygon is refused. Each hole is a well: its ground isn't
+drawn, its walls stand along it where they face you (on its far side), and its floor is drawn at
+the base, in the walls' colour in shade. Several polygons each stand as their own block on the
+same base (dissolve touching ones first for one outline). The outline follows the polygons to about a third of the
+finest mesh cell (a ring narrower than that is left out, and said), and is read again when the
+layer is edited. A box kept from before is dropped when the block is cut to polygons.
+
+With water on the terrain (below), `"block": {"water": {"depth": 12}}` shows it in the walls'
+section: where the block's edge (a round block's circle too) runs inside a water polygon (the first in the layer's rows where
+they overlap, among the features its definition query keeps), the wall shows a band of water from
+the water's level down to its floor, over the walls' colours, in the water layer's solid fill (the
+topmost of its fill layers; one partly transparent laid over a light blue, as a section is opaque),
+lit as the wall is and darker with depth, half as bright at the full
+depth, with a line at the level and one along the floor as dark as the shore band. A DEM holds the
+water's surface, not its bed, so the depth is given: `"depth"` in metres for every water body, or
+`"field": "prof"` names a numeric field of the water layer holding each one's depth (`"depth"` then
+serves the rows with no value, empty or 0). Both are stretched by the exaggeration, and the floor
+goes no lower than the base. The floor follows the shore: no depth at the shoreline, the full depth
+from about the shore band's width in (a few pixels at the view's centre), so the section shows a
+basin, not a cliff. A water body with no depth, or no level, shows none, and setting the block or
+the water says how many of those its definition query keeps have no value in the field. These depths
+are schematic unless they come from a field: say so in the figure's caption. `"water": false` in the
+block takes the water out of the walls (the rest of the block stays as it was); while it is there, taking the terrain's water off, or giving
+it a layer without the depth field, is refused. Deleting the depth field keeps the water's own
+`depth` for all the water, or takes the water out of the walls when there is none, and says so.
+
+When the bed is measured, `"bed": "Bathymetry"` in the block's water names a raster layer of the
+bed's heights (metres on the DEM's vertical datum, stretched by the exaggeration as the level is;
+a topo-bathymetric DEM can be named as its own bed, and a raster of depths turns into heights with
+the raster calculator, `level − depth`). Along each wall's water the floor is then the bed's height,
+read at steps of the bed's cell at the block's centre, longer where that would take more than
+16 384 heights along all the walls' water (read once and kept until the layer, its data or the box
+change), with
+no shore ramp, as the bed reaches the shore itself; where the bed lies above the level there is
+no water. Where the bed has no data (off the raster, its no-data cells) the floor is the field's
+depth or the `"depth"`, with the ramp, as without a bed, and no water without either; one notice
+says along how many stretches and in how many water bodies. The bed alone is enough, without a
+depth or field. The water's shading runs from the level to the deepest point of each stretch.
+`map.terrain` refuses a bed that isn't a raster layer, or a name more than one layer has, before
+the terrain changes, and so a new box for the block that moves it off the bed it keeps. The bed's
+footprint is checked against the block's box when its data is there as the command runs; a bed
+still being read gives no floor until it is, and one whose data lands later off the box is kept,
+the frame then saying it has no heights along the walls' water. The bed is kept by name and
+follows its renames; removing it says the walls fall back to the depth or field meanwhile, and so
+does a project that opens without it, and a layer of its name that isn't a raster (renamed or
+added to it) is said by the frame. A bed deeper
+than the block's base is drawn at the base: give the block a larger `"depth"`. Only the walls show
+the bed: the ground over the water stays flat at its level. Saved projects require
+`terrain-block-water-bed`.
 
 **Water** on the terrain lies flat: `map.terrain` with `{"water": {"layer": "Lakes"}}` names a
 polygon layer of water bodies, and inside each polygon the ground is level, at the lowest height
@@ -143,7 +237,12 @@ to about 4 million heights in all (and one a ring); when the water layer's shore
 longer, all of them are read at one wider step, and a notice says how
 many polygons were. A layer read a view at a time (in chunks, by range) can't be the water. `{"water": false}` takes the water off;
 left out (or `null`), it stays as it was. The water layer is kept by name, follows its renames, and can stay
-hidden; its own symbology still draws it. Rivers stay lines. Over elevation tiles, the levels are
+hidden; its own symbology still draws it. A project that opens with a water layer that no longer holds
+its `"level"` field as a number (the layer's data replaced outside RustGIS, a field renamed other than
+only in case, or turned to text) clears it, as deleting the field does, and says so: its lakes lie at
+their shores' lowest heights.
+So does the block's water `"field"`: its walls show all the water at the block water's `"depth"`, or no
+water without one. Rivers stay lines. Over elevation tiles, the levels are
 read again until the tiles along the shores have come. A Shaded Relief layer draws the water's
 cells at their level with the even light of flat ground, flat or tilted: no hillshade, cast
 shadow, sky, fill light or rock on the water, so a semi-transparent water fill over it shows one
@@ -193,12 +292,14 @@ model has three meshes: **Ground**, the ground inside the block's box on the gri
 lays it on, with the map drawn top down over the box as its texture (its layers, symbology and
 labels, without the scale bar or the credits, at `"texture"` pixels on the box's longer side,
 default 4096, 256 to 8192); **Walls**, the box's four sides from the ground's edge down to the
-base, in the walls' colour; and **Base**, flat at the block's base. The texture holds no light:
+base, in the walls' colour, or, when a polygon layer colours them (`"walls": {"layer": …}`), each
+side with a picture of the classes, hatches and contacts the map shows on it, unlit and at the
+ground texture's pixel size; and **Base**, flat at the block's base. The texture holds no light:
 the 3D viewer lights the model, so a hillshade layer shown on the map is the one light baked in.
 Units are metres east (x), up (y) and south (z) of the box's south-west corner, scaled as at the
 box's centre, with heights above sea level times the exaggeration; the file's `extras` give the
-corner's longitude and latitude. The view's sky, fog and shadows aren't in the model, and walls
-coloured by a polygon layer come in their plain colour for now (said). In the desktop app it
+corner's longitude and latitude. The view's sky, fog and shadows aren't in the model, nor the
+water's section on the walls (said). In the desktop app it
 runs in the background, with the export and **Cancel** in the status bar (elevation tiles are
 waited for, up to a minute); from a script or the command line it runs to its end before it
 answers:
@@ -263,15 +364,17 @@ and **View In Google Earth** open the place in your browser at about the same zo
 The status bar shows the pointer's coordinates while it is over the map, and keeps the last
 position (dimmed) when it leaves, so you can move to the status bar and click it. It reads `—`
 until the pointer has been over the map, and again after you switch to another map or open another
-project. Click the coordinates to step through four formats; the choice is remembered and also
+project. Click the coordinates to step through six formats; the choice is remembered and also
 sets the right-click menu's first row. The same place in each:
 
 | Format | Example | Notes |
 | --- | --- | --- |
+| Map coordinates | `1703188 mE  6420339 mN` | the default: easting and northing in the map's coordinate system, named beside them in the status bar (here Web Mercator), in its unit (`m`, `ft` for international feet, `ftUS` for US survey feet, no unit for another); whole units at a unit a pixel or more, up to three decimals as you zoom in |
 | Decimal degrees | `15.3000° E  49.8500° N` | four decimal places |
 | DMS | `15°18′00.0″ E  49°51′00.0″ N` | degrees, minutes and seconds |
 | UTM | `33north 521567 5521996` | zone and hemisphere (`33south …` south of the equator), easting and northing in metres, rounded to the metre |
 | MGRS | `33U WR 21566 21996` | zone (two digits: `04Q FJ …`) and band, the 100 km square, easting and northing within it, truncated to the metre |
+| Layer coordinates | `4701839 mE  2984581 mN` | easting and northing in the projected coordinate system the active layer was read in (here ETRS89 / LAEA Europe, EPSG:3035), named beside them, in its unit, as map coordinates are; in decimal degrees for a layer in degrees, on another body's map, with no layer active, or in a system whose axes aren't east, then north (a westing and southing, such as South Africa's Lo grids) |
 
 UTM states the hemisphere, as GeographicLib's `GeoConvert -u -l` writes it, not the latitude band:
 in plain UTM a letter after the zone is commonly read as the hemisphere, so `38S` (band S, 32° N
@@ -285,10 +388,20 @@ reference, which has no zone number: a letter for the half (Y for western longit
 eastern ones in the north, A and B in the south, with the 0° and 180° meridians in Z and B),
 the 100 km square and the digits, truncated, `Z AC 77146 62481`. 84° N itself is UPS, 80° S
 itself is UTM. On the map of another body than the Earth the readout shows *No UTM here*
-(or *No MGRS here*) rather than a wrong reference, and degrees still read. Scripts set the format with
-`ui.coordinateFormat={"format":"utm"}` (`decimal`, `dms`, `utm` or `mgrs`); without `format`
-it steps to the next one. A saved format this version doesn't know, say from a newer RustGIS,
-reads as decimal degrees with a notice, and stays saved until you pick a format.
+(or *No MGRS here*) rather than a wrong reference, and degrees still read. Map coordinates read in
+degrees on the globe and on another body's map, since the map's projection is computed on the
+Earth's figure; where the map's projection doesn't reach or folds over (the far side of a polar
+or oblique projection), they read *No map coordinates here*, and the right-click menu's row copies
+latitude and longitude instead. A projection can reach well beyond a national grid's area of use:
+London on a map in LV95 still reads eastings and northings. In map coordinates the right-click
+menu's row copies the system's name after them, `2600173 mE  1200272 mN  EPSG:2056`, so the copy
+says which system it is in; in layer coordinates, the layer's system's code (`… EPSG:3035`), so the copy
+pastes back into **Go To XY**'s position box and the search box (a system with no EPSG code is named
+by its name, which they don't read). Where the layer's system doesn't reach, the row copies latitude
+and longitude. Scripts set the format with `ui.coordinateFormat={"format":"utm"}` (`map`, `layer`, `decimal`,
+`dms`, `utm` or `mgrs`); without `format` it steps to the next one. A saved format this version
+doesn't know, say from a newer RustGIS, reads in map coordinates with a notice, and stays saved
+until you pick a format.
 
 `map.convertPosition` gives a place in all of these forms at once, without moving the map, for
 scripts, Python and the AI Assistant. It takes the place as `map.goToXY` does: `lon` and `lat`
@@ -400,7 +513,11 @@ place names there. On the desktop, its optional `url` selects another Valhalla s
 </figure>
 
 **Home › Add › Basemap** offers five built-in basemaps drawn from a world outline (Paper, Midnight,
-Ocean, Atlas, Blank), which need no network, and web tile layers over them:
+Ocean, Atlas, Blank), which need no network, and web tile layers over them. On Blank, **Paper
+color** under the basemaps sets the colour the map draws where it would draw white, a tilted view's
+sky included, so a map frame sits on a coloured layout page without a white box around it
+(`map.basemap {"name": "blank", "color": "#F1EADF"}`). Choosing another basemap takes the paper
+colour off, as that basemap draws its own colours:
 
 - **Raster tiles** from an XYZ or TMS template (`https://…/{z}/{x}/{y}.png`; `{-y}` for rows
   from the south, `{s}` for subdomains, `{q}` for Bing-style quadkeys) or a WMS through
@@ -679,8 +796,10 @@ project switches its countries when the new borders arrive; others keep the laye
 ## Projections
 
 The flat map is drawn in Web Mercator by default. **View › Projection** switches it to another
-projection, and clicking the coordinate system in the status bar opens the **Coordinate
-System** dialog, which also takes a projected EPSG code (such as `3035`, `32633` for UTM zone
+projection. The coordinate system button in the status bar opens the **Coordinate System**
+dialog, as does **Coordinate System…** on the right-click menu of the map's entry at the top of
+the Layers pane (also on the menus of the map's tab and of its entry in the Browser, for the map
+in view). The dialog also takes a projected EPSG code (such as `3035`, `32633` for UTM zone
 33N or `2056` for Switzerland) or an ESRI code, the one `.prj` files and ArcGIS name (such as
 `ESRI:102033` for South America Albers Equal Area Conic, or `ESRI:54030` for World Robinson). A
 code whose projection method RustGIS can't compute is refused with the reason, rather than drawn
@@ -755,7 +874,12 @@ both sides of the map. Each projection has an area of use: polar projections sho
 their hemisphere poleward of 30°, regional ones their region, transverse Mercator (UTM) zones
 30° either side of their meridian, and data outside it isn't drawn. Switching keeps the centre
 and scale, and the choice is saved with the map (`map.projection` from the command line). A
-raster already in the map's coordinate system draws without being reprojected. To open every new
+raster already in the map's coordinate system draws without being reprojected, and so does a
+vector layer read from a file in it. On a map in another EPSG or ESRI system limited to an area of
+use, a layer is drawn into it by the direct transformation between the two systems (the datum
+shift PROJ picks for the pair, not one through WGS 84), and its vertices are edited and snapped
+where they are drawn; Web Mercator, the globe and world projections draw through
+longitude/latitude. To open every new
 session in a projection, set it in **Settings › Start-up › Projection**. Robinson, Equal
 Earth, Natural Earth, Winkel Tripel and Eckert IV are computed by RustGIS itself on a sphere,
 so EPSG:8857 (Equal Earth) works too. So is the sinusoidal projection, on a sphere or an
@@ -764,8 +888,8 @@ World, Sphere and Africa Sinusoidal (`ESRI:54008`, `53008`, `102011`) can be the
 
 ### Finding a coordinate system
 
-The coordinate system boxes of the Coordinate System dialog, Define Projection, the Shapefile, DXF
-and CSV imports, the measured grid, **Settings › Start-up › Projection** and the analysis
+The coordinate system boxes of the Coordinate System dialog, Project Properties, Define Projection,
+the Shapefile, DXF and CSV imports, the measured grid, **Settings › Start-up › Projection** and the analysis
 environment search as you type. A box finds a system by its code (`3035`, `EPSG:3035`,
 `esri:102033`), by words of its name (`lv95`, `utm 32n wgs`), by its projection method (`albers`,
 `oblique mercator`) or by its area of use (`switzerland`), and lists the matches under the box: the
@@ -786,6 +910,44 @@ or ↓ chose a row. A box for the map, the measured grid or the analysis environ
 systems only. Text the list doesn't hold, such as WKT or a PROJ string, is used as typed. A system
 is remembered once it is applied or its import starts; **Clear** beside **Recently used** in the
 Coordinate System dialog forgets them all.
+
+### The project's coordinate system
+
+A project can have a coordinate system of its own, set in **Project Properties** (the project
+page's **Project Properties…** button, or `project.coordinateSystem` from the command line, Python
+or the Assistant). New maps are drawn in it, starting where the active map is looking, and new
+empty layers from **Layer Templates** hold their coordinates in it, so features drawn in them are
+stored in its units. Maps and layers already in the project keep their own systems. A system in
+degrees, or one without an EPSG or ESRI code, can't be a map's projection: new maps then stay in
+Web Mercator, and RustGIS says why. A project without one works as before.
+
+Tools follow it too. A tool that works in longitude/latitude (on a layer in degrees, or one that
+always does) gives its new layers in the project's system, converted, and with it as their own, so
+they export in it; one with a place the system can't hold (beyond 85.05° in Web Mercator, say)
+stays in longitude/latitude, and the tool says so. A tool that works in its first layer's own
+projected system keeps its output there. Shortest Route, Simulation and Convert Labels to
+Annotation do the same with the layer they make from another. IDW, Kriging, Kernel Density and
+the Geostatistical Wizard make a raster from a layer in degrees, or with no system, in the
+project's when it is projected,
+and say so (`crs: "EPSG:4326"` still makes it in degrees). An export of a layer with no system of
+its own (one drawn in longitude/latitude, say) is written in the project's system where the format
+can hold one (GeoPackage, Shapefile, FlatGeobuf, GeoParquet), and says so. A geocentric project system holds no map
+coordinates, so outputs and exports stay in longitude/latitude in it.
+
+**While it has none, take it from the first layer added** gives the project the system of the next
+layer added from data (**Home › Add**: a file, a URL, a service, a database; or a map imported, an
+offline map opened, layers pasted) that says what system
+it is in (a raster's, or a file's such as a GeoPackage's or a Shapefile's `.prj`), and says so; Undo
+takes it back with the layer. A tool's output gives none. A layer that names no system, taken for
+longitude/latitude, gives none, nor does a raster read as WGS 84 because its coordinates look like
+degrees; one that names WGS 84 or another system in degrees gives that, and new maps then stay in
+Web Mercator. A raster read in place gives its system once its pixels have arrived, at the next
+change to the project. The setting and the option are saved with the project;
+an older RustGIS refuses a project that has them (it needs `project-crs`) rather than saving it
+again without them.
+
+In the **Coordinate System** dialog, **Use the project's** and **Use the first layer's** pick the
+project's system or that of the map's first layer with one, and Apply draws the map in it.
 
 ## Globe
 
@@ -838,12 +1000,39 @@ picking one shows it:
   southern Norway's and Svalbard's wider zones. Once no more than eight zone-and-band areas are in
   view, each also gets its own eastings and northings, at the same interval in all of them and
   cut at the zone's edges.
+- **MGRS**: the Military Grid Reference System's grid (`"mgrs"` in the command): the same zones
+  and bands as grid zone designations, drawn heavier. Once no more than eight are in view, each gets
+  its own grid at a power of ten that suits the scale, between three and thirty lines across the
+  view: 100 km, then 10 km, 1 km and, zoomed in closest, 100 m (100 km while more than four grid
+  zone designations show). The 100 km lines, the edges of the 100 km squares, stay heavier than the
+  finer ones. Zoomed out, each grid zone designation is named (`33U`); once the 100 km squares are
+  large enough on the screen, each is named by its letters (`VP`), with its grid zone designation
+  (`33U VP`) when more than one is in view. A zone or square cut too small for its name isn't
+  named, and the names aren't drawn on a tilted view. Nothing is drawn yet north of 84° N or south
+  of 80° S, where MGRS uses UPS.
 
-The grids have no labels on the map; the status bar reads coordinates in UTM or MGRS. Like the
+Only the MGRS grid is labeled on the map; the status bar reads coordinates in UTM or MGRS. Like the
 latitudes and longitudes, they aren't drawn on the copies of the world a flat map shows past
 ±180°. The type and system are saved with the map; a project whose measured grid names a system
 this version can't use (one in degrees, or a PROJ string the web app can't read) opens without it,
 and says so.
+
+Two more settings in the same menu apply to every type, and are saved with the map:
+
+- **Draw on top of layers** (`"onTop"` in the command; off by default, and `null` goes back to
+  it): by default the grid lines are drawn with the basemap, under the map's layers and web tile
+  layers, so a filled layer hides them. With it on, they are drawn over every layer and tile
+  layer, still under the labels. They then also draw over the highlights of selected features.
+  The MGRS names are labels, so they're drawn over the layers either way, as the layers' own
+  labels are: a filled layer can hide the lines under a name but not the name. They go with the
+  lines when the grid's opacity is 0, and pause with the labels.
+- **Grid color** (`"color"`: `"#RRGGBB"` or `"#RRGGBBAA"`, with its opacity): the lines' color. By
+  default it is the basemap's own grid color, which is faint; **Default** (`null` or `""` in the
+  command) goes back to it. The MGRS names take the same color, fully opaque. Major and minor
+  lines keep their widths.
+
+Neither setting shows or hides the grid. A project that uses either needs a RustGIS that knows
+it: an older one refuses to open it rather than drop the setting.
 
 **Global** shows a globe; **Local** a flat view centred where you are (azimuthal equidistant;
 not in the web app, which doesn't include that projection).

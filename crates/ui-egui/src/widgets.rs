@@ -60,6 +60,66 @@ impl<T: Copy + Default + PartialEq + Send + Sync + 'static> Dragged<T> {
     }
 }
 
+/// What a row that can be dragged to another place (`reorder`) senses (#2958): clicks, and drags
+/// unless a finger is on the screen. While a finger is down the list's drag-to-scroll must win a
+/// swipe, so the row senses clicks only and `reorder_drag` arms its drag by a long press. The
+/// mouse of a touch-screen laptop keeps dragging rows.
+pub(crate) fn reorder_sense(ui: &Ui, reorder: bool) -> Sense {
+    if reorder && !ui.input(|i| i.any_touches()) { Sense::click_and_drag() } else { Sense::click() }
+}
+
+fn touched_row() -> egui::Id {
+    egui::Id::NULL.with("reorder_touched_row")
+}
+
+/// After the scroll area `area` of a list of reorderable rows: gives it the drag of a finger that
+/// came down on one of them, so a swipe scrolls the list (#2958). Every such row must sit inside
+/// a list that calls this, or the next list that does takes its drag.
+pub(crate) fn yield_touch_drag(ctx: &egui::Context, area: egui::Id) {
+    if ctx.data(|d| d.get_temp::<bool>(touched_row())) == Some(true) {
+        ctx.data_mut(|d| d.remove::<bool>(touched_row()));
+        // The id egui 0.37 gives the drag of a scroll area's content (`scroll_area.rs`); the
+        // swipe tests in `panes.rs` fail if it changes.
+        ctx.set_dragged_id(area.with("area"));
+    }
+}
+
+/// Whether the drag of the row `resp` starts this frame (#2958): with the mouse, when it starts a
+/// drag; with a finger, when it moves after a long press (egui reads the long press as a click of
+/// the context menu and lets go of the row's drag, so the long press arms the row for that press
+/// only, and the menu closes as the item is taken). Without `reorder` it never does.
+pub(crate) fn reorder_drag(ui: &Ui, resp: &Response, reorder: bool) -> bool {
+    if !reorder {
+        return false;
+    }
+    if resp.drag_started_by(egui::PointerButton::Primary) {
+        return true;
+    }
+    // A first contact is read with the senses of the frame before, when no finger was down, so
+    // the row owns its drag: noted for the list to take it (`yield_touch_drag`).
+    if resp.is_pointer_button_down_on() && ui.input(|i| i.any_touches() && i.pointer.any_pressed()) {
+        ui.ctx().data_mut(|d| d.insert_temp(touched_row(), true));
+    }
+    let armed = egui::Id::NULL.with("reorder_long_press");
+    let ctx = ui.ctx();
+    // The row and when its press began: a later press never matches, so an arm left behind by a
+    // row that was not drawn when the finger lifted is dead.
+    let press = (resp.id, ui.input(|i| i.pointer.press_start_time()));
+    if resp.long_touched() {
+        ctx.data_mut(|d| d.insert_temp(armed, press));
+        return false;
+    }
+    if ctx.data(|d| d.get_temp::<(egui::Id, Option<f64>)>(armed)) != Some(press) {
+        return false;
+    }
+    let moved = ui.input(|i| i.pointer.press_origin().zip(i.pointer.latest_pos()).is_some_and(|(a, b)| (b - a).length() > 8.0));
+    if moved {
+        ctx.data_mut(|d| d.remove::<(egui::Id, Option<f64>)>(armed));
+        egui::Popup::close_all(ctx);
+    }
+    moved
+}
+
 /// Makes the command the caller runs next, for a change of `r`, part of the undo step of the
 /// pointer press making it: a number dragged, or a colour picked in its picker, is one step to
 /// undo however many changes it makes (#1194). A number typed into `r` is a step of its own, even
@@ -139,6 +199,44 @@ pub(crate) fn changed(r: &Response) -> bool {
     r.changed() && !escaped(r)
 }
 
+/// The cursor (and selection) of the text box `id`, in characters; `None` before it has one.
+pub(crate) fn cursor_range(ctx: &egui::Context, id: egui::Id) -> Option<egui::text::CCursorRange> {
+    egui::widgets::text_edit::TextEditState::load(ctx, id)?.cursor.char_range()
+}
+
+/// Puts the cursor (and selection) of the text box `id` at `range`, keeping what else its state
+/// holds (the undo history).
+pub(crate) fn set_cursor_range(ctx: &egui::Context, id: egui::Id, range: egui::text::CCursorRange) {
+    let mut state = egui::widgets::text_edit::TextEditState::load(ctx, id).unwrap_or_default();
+    state.cursor.set_char_range(Some(range));
+    state.store(ctx, id);
+}
+
+/// Where a text box's laid-out text is drawn from: add its galley's own coordinates to this to get
+/// screen ones (the Script box's marks and highlights are painted over its rows with it).
+pub(crate) fn text_origin(out: &egui::text_edit::TextEditOutput) -> egui::Vec2 {
+    (out.galley_pos - egui::vec2(out.galley.rect.left(), 0.0)).to_vec2()
+}
+
+/// A flat icon button for a code editor's own bars (find, and what comes next): [`FLAT_BUTTON`] square, no
+/// border, its icon drawn in code and a hover fill. `label` is what a screen
+/// reader says; `hover` the tooltip. Off, it takes no click.
+pub(crate) fn flat_icon_button(ui: &mut Ui, icon: &str, label: &str, hover: &str, enabled: bool) -> Response {
+    let t = Tokens::get(ui.ctx());
+    let sense = if enabled { Sense::click() } else { Sense::hover() };
+    let (r, resp) = ui.allocate_exact_size(vec2(FLAT_BUTTON, FLAT_BUTTON), sense);
+    if enabled && resp.hovered() {
+        ui.painter().rect_filled(r, CornerRadius::same(4), t.hover);
+    }
+    let ink = if enabled { t.text } else { t.text_dim.gamma_multiply(0.6) };
+    icons::paint(ui.painter(), r.shrink(2.0), icon, ink, t.accent);
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, label));
+    resp.on_hover_text(hover)
+}
+
+/// The side of a [`flat_icon_button`].
+pub(crate) const FLAT_BUTTON: f32 = 22.0;
+
 pub fn text_w(ui: &Ui, s: &str, font: egui::FontId) -> f32 {
     ui.ctx().fonts_mut(|f| f.layout_no_wrap(s.to_string(), font, egui::Color32::WHITE).size().x)
 }
@@ -155,8 +253,8 @@ pub(crate) struct Tab<T> {
 /// A row of tabs drawn as the ribbon's: the chosen one open onto the pane below with its accent
 /// bar, a base line and a hover fill; as the pane narrows, each tab drops its icon, then its name
 /// (the icon alone, its hover text — or its name — on hover). `current` becomes the chosen tab's
-/// value; returns whether it changed.
-pub(crate) fn tabs<T: Copy + PartialEq>(ui: &mut Ui, t: &Tokens, id: egui::Id, current: &mut T, tabs: &[Tab<T>]) -> bool {
+/// value.
+pub(crate) fn tabs<T: Copy + PartialEq>(ui: &mut Ui, t: &Tokens, id: egui::Id, current: &mut T, tabs: &[Tab<T>]) {
     let font = |on: bool| if on { semibold(12.5) } else { regular(12.5) };
     let (pad, icon, gap, h) = (8.0, 16.0, 5.0, 30.0);
     // Measured in the chosen tab's font, so the tabs don't move as another is chosen.
@@ -176,7 +274,6 @@ pub(crate) fn tabs<T: Copy + PartialEq>(ui: &mut Ui, t: &Tokens, id: egui::Id, c
     let base = row.max.y - 0.5;
     ui.painter().hline(row.x_range(), base, Stroke::new(1.0, t.border));
     let mut x = row.min.x;
-    let mut changed = false;
     for (tab, w) in tabs.iter().zip(text) {
         let shown = tl!(tab.label);
         let on = tab.value == *current;
@@ -217,12 +314,10 @@ pub(crate) fn tabs<T: Copy + PartialEq>(ui: &mut Ui, t: &Tokens, id: egui::Id, c
                 resp = resp.on_hover_text(tl!(hover));
             }
         }
-        if resp.clicked() && *current != tab.value {
+        if resp.clicked() {
             *current = tab.value;
-            changed = true;
         }
     }
-    changed
 }
 
 /// The shortcut of a command run without parameters (`⌘S` on a Mac, as egui reads the keys,
@@ -282,18 +377,23 @@ fn tooltip_for(app: &RustGisApp, resp: Response, title: &str, desc: &str, id: &s
 }
 
 fn bg(ui: &Ui, r: Rect, resp: &Response, checked: bool, t: &Tokens) {
-    let fill = if resp.is_pointer_button_down_on() {
-        t.pressed
-    } else if checked {
-        t.checked
-    } else if resp.hovered() {
-        t.hover
-    } else {
-        return;
-    };
+    let Some(fill) = bg_fill(resp, checked, t) else { return };
     ui.painter().rect_filled(r, CornerRadius::same(6), fill);
     if checked {
         ui.painter().rect_stroke(r, CornerRadius::same(6), Stroke::new(1.0, t.accent.gamma_multiply(0.55)), egui::StrokeKind::Inside);
+    }
+}
+
+/// The fill a ribbon button paints behind its icon in `resp`'s state, if any (none at rest).
+pub fn bg_fill(resp: &Response, checked: bool, t: &Tokens) -> Option<egui::Color32> {
+    if resp.is_pointer_button_down_on() {
+        Some(t.pressed)
+    } else if checked {
+        Some(t.checked)
+    } else if resp.hovered() {
+        Some(t.hover)
+    } else {
+        None
     }
 }
 
@@ -334,9 +434,8 @@ pub fn big(
 /// The shared icon and label layout of large ribbon controls. A split button gives this only
 /// its primary region, keeping even a long translated label clear of the adjacent arrow.
 fn paint_big(ui: &Ui, r: Rect, icon: &str, label: &str, on: bool, menu: bool, t: &Tokens) {
-    let ic = Rect::from_center_size(pos2(r.center().x, r.min.y + 21.0), vec2(32.0, 32.0));
     let (c, a) = if on { (t.icon, t.accent) } else { (t.text_disabled, t.text_disabled) };
-    icons::paint(ui.painter(), ic, icon, c, a);
+    icons::paint(ui.painter(), big_icon_rect(r), icon, c, a);
     let mut lines = label.split('\n').peekable();
     let mut y = r.min.y + 42.0;
     while let Some(l) = lines.next() {
@@ -507,7 +606,7 @@ fn small_button(
     let (r, resp) = ui.allocate_exact_size(vec2(SMALL_ICON_BUTTON_WIDTH + tw, 22.0), Sense::click());
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, on, if label.is_empty() { desc } else { label }));
     bg(ui, r, &resp, checked, &t);
-    let ic = Rect::from_center_size(pos2(r.min.x + 13.0, r.center().y), vec2(18.0, 18.0));
+    let ic = small_icon_rect(r);
     let (c, a) = if on { (t.icon, t.accent) } else { (t.text_disabled, t.text_disabled) };
     icons::paint(ui.painter(), ic, icon, c, a);
     if !label.is_empty() {
@@ -584,6 +683,11 @@ fn small_menu_with(
     ui.painter().text(pos2(r.min.x + 26.0, r.center().y), Align2::LEFT_CENTER, label, regular(11.5), t.text);
     caret(ui.painter(), pos2(r.max.x - 9.0, r.center().y), t.text);
     let resp = tooltip(app, resp, label, desc, "ui.menu", &Value::Null);
+    // A click on the suggestion list of a box in the menu (Display Filters) isn't one outside it,
+    // even past the menu's edge.
+    let on_list = crate::completion::pressed_over_menu(ui.ctx());
+    let close =
+        if on_list && close == egui::PopupCloseBehavior::CloseOnClickOutside { egui::PopupCloseBehavior::IgnoreClicks } else { close };
     egui::Popup::menu(&resp).close_behavior(close).show(|ui| {
         ui.set_min_width(MENU_MIN_W);
         menu(ui, app);
@@ -595,12 +699,23 @@ fn small_menu_with(
 pub fn row_button(ui: &mut Ui, on: bool, button: egui::Button<'_>, expand: f32) -> Response {
     let under = ui.painter().add(egui::Shape::Noop);
     let resp = ui.add_enabled(on, button);
-    if on && (resp.hovered() || resp.is_pointer_button_down_on()) {
-        let t = Tokens::get(ui.ctx());
-        let fill = if resp.is_pointer_button_down_on() { t.pressed } else { t.hover };
+    if let Some(fill) = row_fill(on, &resp, &Tokens::get(ui.ctx())) {
         ui.painter().set(under, egui::Shape::rect_filled(resp.rect.expand2(vec2(expand, 0.0)), CornerRadius::same(5), fill));
     }
     resp
+}
+
+/// The highlight a menu row paints under itself in `resp`'s state, if any (none at rest or disabled).
+pub fn row_fill(on: bool, resp: &Response, t: &Tokens) -> Option<egui::Color32> {
+    if !on {
+        None
+    } else if resp.is_pointer_button_down_on() {
+        Some(t.pressed)
+    } else if resp.hovered() {
+        Some(t.hover)
+    } else {
+        None
+    }
 }
 
 /// Room for a menu row's icon before its label.
@@ -608,12 +723,34 @@ const MENU_ICON_W: f32 = 22.0;
 
 /// A menu row that runs a command (disabled when the command is).
 pub fn menu_item(ui: &mut Ui, app: &mut RustGisApp, icon: &str, label: &str, id: &str, params: Value) {
+    menu_item_response(ui, app, icon, label, id, params);
+}
+
+/// [`menu_item`], returning the row's response.
+pub fn menu_item_response(ui: &mut Ui, app: &mut RustGisApp, icon: &str, label: &str, id: &str, params: Value) -> Response {
     let on = enabled(app, id);
     let shortcut = crate::keymap::shortcut_text(ui.ctx(), app, id, &params);
-    if menu_row(ui, icon, tl!(label), &shortcut, on).clicked() {
+    let resp = menu_row(ui, icon, tl!(label), &shortcut, on);
+    if resp.clicked() {
         let _ = app.run_by_user(id, params);
         ui.close();
     }
+    resp
+}
+
+/// Where a menu row draws its icon.
+pub fn menu_icon_rect(ui: &Ui, resp: &Response) -> Rect {
+    Rect::from_center_size(resp.rect.left_center() + vec2(ui.spacing().button_padding.x + MENU_ICON_W / 2.0 - 2.0, 0.0), vec2(16.0, 16.0))
+}
+
+/// Where a large button draws its icon.
+pub fn big_icon_rect(r: Rect) -> Rect {
+    Rect::from_center_size(pos2(r.center().x, r.min.y + 21.0), vec2(32.0, 32.0))
+}
+
+/// Where a small button draws its icon.
+pub fn small_icon_rect(r: Rect) -> Rect {
+    Rect::from_center_size(pos2(r.min.x + 13.0, r.center().y), vec2(18.0, 18.0))
 }
 
 /// A menu row with an icon (empty for none) before an already translated label, and a shortcut
@@ -677,16 +814,7 @@ fn menu_icon(ui: &Ui, resp: &Response, icon: &str) {
         return;
     }
     let t = Tokens::get(ui.ctx());
-    icons::paint(
-        ui.painter(),
-        Rect::from_center_size(
-            resp.rect.left_center() + vec2(ui.spacing().button_padding.x + MENU_ICON_W / 2.0 - 2.0, 0.0),
-            vec2(16.0, 16.0),
-        ),
-        icon,
-        t.icon,
-        t.accent,
-    );
+    icons::paint(ui.painter(), menu_icon_rect(ui, resp), icon, t.icon, t.accent);
 }
 
 /// A ribbon group: controls laid out left to right over a centred label, with a separator.
@@ -773,6 +901,11 @@ pub fn primary_button(ui: &mut Ui, label: &str, enabled: bool, min_size: egui::V
     ui.painter().rect_filled(r, CornerRadius::same(6), fill);
     centred_label(ui, r, label, font, egui::Color32::WHITE);
     if enabled { resp.on_hover_cursor(egui::CursorIcon::PointingHand) } else { resp }
+}
+
+/// Maximum content width inside the dialog frame and a small margin at each edge of the viewport.
+pub(crate) fn dialog_width(ctx: &egui::Context, preferred: f32, frame: egui::Frame) -> f32 {
+    preferred.min((ctx.content_rect().width() - frame.total_margin().sum().x - 16.0).max(0.0))
 }
 
 /// A dialog button (OK, Cancel…): `fill` paints it as the default action, otherwise it takes the
@@ -943,6 +1076,50 @@ pub fn picked_colour(hsva: egui::ecolor::Hsva, before: egui::ecolor::Hsva, old: 
 #[cfg(test)]
 mod tests {
     use egui_kittest::kittest::Queryable;
+
+    /// #2958: a long press whose row is gone when the finger lifts arms no later press, even when
+    /// the row comes back under a finger already down.
+    #[test]
+    fn a_long_press_arms_only_its_own_press() {
+        use egui::{Event, Modifiers, PointerButton, TouchDeviceId, TouchId, TouchPhase};
+        // Whether the row is drawn, and how many drags it started.
+        let mut h = egui_kittest::Harness::builder().with_size(egui::vec2(200.0, 200.0)).build_ui_state(
+            |ui, (shown, drags): &mut (bool, usize)| {
+                if *shown {
+                    let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(200.0, 100.0));
+                    let resp = ui.interact(rect, egui::Id::unique("row"), super::reorder_sense(ui, true));
+                    *drags += usize::from(super::reorder_drag(ui, &resp, true));
+                }
+            },
+            (true, 0),
+        );
+        let touch = |phase, pos| Event::Touch { device_id: TouchDeviceId(1), id: TouchId(1), phase, pos, force: None };
+        let button = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        let at = egui::pos2(50.0, 50.0);
+        let press = |h: &mut egui_kittest::Harness<'_, (bool, usize)>| {
+            h.event(Event::PointerMoved(at));
+            h.event(touch(TouchPhase::Start, at));
+            h.event(button(at, true));
+            h.step();
+        };
+        h.step();
+        press(&mut h);
+        for _ in 0..6 {
+            h.step();
+        }
+        h.state_mut().0 = false;
+        h.event(touch(TouchPhase::End, at));
+        h.event(button(at, false));
+        h.event(Event::PointerGone);
+        h.step();
+        press(&mut h);
+        h.state_mut().0 = true;
+        let moved = at + egui::vec2(0.0, 40.0);
+        h.event(touch(TouchPhase::Move, moved));
+        h.event(Event::PointerMoved(moved));
+        h.step();
+        assert_eq!(h.state().1, 0);
+    }
 
     /// Opens a colour button's picker and says whether it offers additive blending.
     fn offers_additive(button: fn(&mut egui::Ui, &mut egui::Color32)) -> bool {

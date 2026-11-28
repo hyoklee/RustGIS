@@ -37,10 +37,11 @@ on:
 
 # A pull request's runs are grouped by its number, not by github.ref: a run GitHub creates after
 # the pull request has merged gets the base branch's ref (refs/heads/main), and would otherwise
-# join main's group and cancel main's run.
+# join main's group and cancel main's run. Never cancel in-progress `main` runs so macOS and
+# Windows finish and populate their caches instead of repeatedly timing out mid-run.
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number && format('pr-{0}', github.event.pull_request.number) || github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 permissions:
   contents: read
@@ -53,6 +54,8 @@ jobs:
   lint:
     name: Lint (pre-commit)
     runs-on: ubuntu-latest
+    env:
+      CARGO_PROFILE_DEV_DEBUG: 0
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
@@ -70,6 +73,9 @@ jobs:
   wasm:
     name: Web app (wasm32)
     runs-on: ubuntu-latest
+    env:
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_DEV_OPT_LEVEL: 0
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
@@ -81,6 +87,26 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Build for the browser
         run: cargo build --locked --target wasm32-unknown-unknown -p rustgis-web
+      # The build above compiles; this runs it. Trunk packages that same build (no second compile)
+      # with the deployed service worker, and the smoke test starts it in the runner's Chrome,
+      # offline, adds data, runs a command, saves and reopens, failing on any page error or panic
+      # (apps/rustgis-web/smoke/run.mjs).
+      - name: Run the web app in a browser
+        # About 40 s on a runner; a hang ends here rather than at the job's six hours.
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          # Pinned Trunk release, checksum-verified, as web-deploy.yml installs it.
+          curl -sSfL -o "$RUNNER_TEMP/trunk.tar.gz" https://github.com/trunk-rs/trunk/releases/download/v0.21.14/trunk-x86_64-unknown-linux-gnu.tar.gz
+          echo "f2b4680cd239693a646a2795e4633c625328d7b2a044fbe749fa3a2fe9e7036b  $RUNNER_TEMP/trunk.tar.gz" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/bin" && tar xzf "$RUNNER_TEMP/trunk.tar.gz" -C "$RUNNER_TEMP/bin" trunk
+          # The page names the release profile (`web`, fat LTO: a quarter of an hour), which would
+          # outrank --cargo-profile; this throwaway checkout drops it to package the dev build.
+          sed -i 's/ data-cargo-profile="web"//' apps/rustgis-web/index.html
+          if grep -q 'data-cargo-profile=' apps/rustgis-web/index.html; then echo "::error::apps/rustgis-web/index.html still names a Cargo profile" >&2; exit 1; fi
+          (cd apps/rustgis-web && "$RUNNER_TEMP/bin/trunk" build --locked --cargo-profile dev)
+          cargo xtask web-pwa dist/web
+          node apps/rustgis-web/smoke/run.mjs --dist dist/web --chrome "$(command -v google-chrome)"
 
   # The iOS app (apps/rustgis-mobile, #1902): linted for devices and built for the Simulator,
   # where macOS is tested (pushes to main, a manual run on every platform, a pull request labelled
@@ -88,11 +114,8 @@ jobs:
   # added, not straight away (ci-label.yml runs test-rust.yml only).
   ios:
     name: iOS app
-    if: >-
-      github.event_name == 'push'
-      || (github.event_name == 'workflow_dispatch' && inputs.platforms != 'linux')
-      || contains(github.event.pull_request.labels.*.name, 'ci:macos')
-      || contains(github.event.pull_request.labels.*.name, 'ci:full')
+    needs: plan
+    if: needs.plan.outputs.ios == 'true'
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -115,10 +138,8 @@ jobs:
   # platform, a pull request labelled `ci:full`), from the next push after the label is added.
   android:
     name: Android app
-    if: >-
-      github.event_name == 'push'
-      || (github.event_name == 'workflow_dispatch' && inputs.platforms != 'linux')
-      || contains(github.event.pull_request.labels.*.name, 'ci:full')
+    needs: plan
+    if: needs.plan.outputs.android == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -129,7 +150,7 @@ jobs:
         with:
           # Only main saves the cache (see test-rust.yml).
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2
+      - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2
         with:
           tool: cargo-ndk
       # The platform the manifest targets (build-apk.sh refuses an older one).
@@ -140,27 +161,64 @@ jobs:
 
   # Every dependency's licence must be one the project accepts (deny.toml). The third-party
   # notices the packages ship (`cargo xtask notices`) only warn here when out of date, since
-  # Dependabot can't regenerate them; the release build requires them current.
+  # Dependabot can't regenerate them; the release build requires them current. On PRs and the merge
+  # queue, skip the slow `cargo about` checks when no dependency, licence or notice file changed.
   licenses:
     name: Licences
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          filter: blob:none
+          persist-credentials: false
+      - id: scope
+        name: Check if licence files changed
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT" != pull_request ] && [ "$EVENT" != merge_group ]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          base="origin/${BASE_REF:-main}"
+          if ! fork_point="$(git merge-base HEAD "$base" 2>/dev/null)"; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if ! changed="$(git diff --name-only "$fork_point" HEAD 2>/dev/null)"; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if grep -qE '^(Cargo\.lock|(.*/)?Cargo\.toml|deny\.toml|about\.toml|xtask/src/(main|notices)\.rs|(.*/)?THIRD-PARTY-LICENSES\.txt|\.github/scripts/(check-cargo-sources|review-deferrals|ratchet-limits|test_[^/]+)\.py|\.github/workflows/ci\.yml|crates/map/src/color/(scientific|matplotlib)\.rs|crates/tiles/src/(symbols|style)\.rs|crates/data/src/(raster/crs|esripbf)\.rs)$|^(third-party/|\.cargo/)' <<<"$changed"; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "No dependency, licence or notice files changed; skipping."
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          fi
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        if: steps.scope.outputs.run == 'true'
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        if: steps.scope.outputs.run == 'true'
         with:
           # Only main saves the cache (see test-rust.yml).
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2
+      - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2
+        if: steps.scope.outputs.run == 'true'
         with:
           tool: cargo-deny,cargo-about@0.9.2
       - name: Cargo source replacements
+        if: steps.scope.outputs.run == 'true'
         run: |
           python3 -m unittest discover -s .github/scripts -p 'test_*.py'
           python3 .github/scripts/check-cargo-sources.py
       - name: Dependency licences and sources
+        if: steps.scope.outputs.run == 'true'
         run: cargo deny --locked check licenses sources
       - name: Third-party notices
+        if: steps.scope.outputs.run == 'true'
         # Exit code 2 is stale notices (a warning); anything else (cargo-about failing, a licence
         # it can't work out) fails the job.
         run: |
@@ -175,29 +233,123 @@ jobs:
   schema:
     name: Project schema
     runs-on: ubuntu-latest
+    env:
+      CARGO_PROFILE_DEV_DEBUG: 0
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          filter: blob:none
+          persist-credentials: false
+      - id: scope
+        name: Check if schema-related files changed
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT" != pull_request ] && [ "$EVENT" != merge_group ]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          base="origin/${BASE_REF:-main}"
+          if ! fork_point="$(git merge-base HEAD "$base" 2>/dev/null)"; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if ! changed="$(git diff --name-only "$fork_point" HEAD 2>/dev/null)"; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if grep -qE '^(crates/(geom|data|map|analysis|tiles|render|plugins|geolibre|engine)/|schema/|Cargo\.(toml|lock)$|rust-toolchain|xtask/src/main\.rs$|\.github/workflows/ci\.yml$)' <<<"$changed"; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "No schema-related files changed; skipping."
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          fi
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        if: steps.scope.outputs.run == 'true'
         with:
           # `cargo xtask schema --check` lints the code behind the `schema` feature first.
           components: clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        if: steps.scope.outputs.run == 'true'
         with:
           # Only main saves the cache (see test-rust.yml).
           save-if: ${{ github.ref == 'refs/heads/main' }}
       # The committed schema matches the types the project is saved from, and the fixture projects
       # open. `--locked` on the outer run too, so a stale Cargo.lock is refused before xtask starts.
       - name: Check the project file's schema
+        if: steps.scope.outputs.run == 'true'
         run: cargo run --locked -q -p xtask -- schema --check
       # Every fixture, not only those the pull request changes (as pre-commit does), so a change
       # to the schema alone is checked against them too.
       - name: Validate the fixture projects against the schema
+        if: steps.scope.outputs.run == 'true'
         run: pipx run check-jsonschema==0.39.0 --schemafile schema/project.schema.json --default-filetype json schema/fixtures/*.rgis
-      # Timer waits and ignored tests carry their reasons. xtask's own test checks this too, but
-      # `test` runs only the packages a pull request changes, so a new wait elsewhere got past it
-      # and failed main (#2289). This runs on the whole workspace every time.
-      - name: Test hygiene
-        run: cargo run --locked -q -p xtask -- test-hygiene
+
+  # Direct uses of a layer's rows outside rustgis-data may not rise above xtask/row-uses.txt
+  # (`cargo xtask rows`, #2431). The compiler counts them as deprecation warnings, so this job
+  # leaves warnings as warnings; the lint job denies them in the normal build.
+  rows:
+    name: Direct row uses
+    runs-on: ubuntu-latest
+    env:
+      RUSTFLAGS: ""
+      CARGO_PROFILE_DEV_DEBUG: 0
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          # Only main saves the cache (see test-rust.yml).
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Count direct row uses
+        run: cargo run --locked -q -p xtask -- rows
+
+  # A review point left for the release quality pass must be a quality point
+  # (.github/scripts/review-deferrals.py). The merge queue's run sees replies posted after the last
+  # push. It runs the checkout with a read-only token and no secrets, like every job here.
+  deferrals:
+    name: Review deferrals
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: No defect left for the release quality pass
+        if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          MERGE_GROUP_REF: ${{ github.event.merge_group.head_ref }}
+        run: python3 .github/scripts/review-deferrals.py
+
+  # xtask/row-uses.txt and xtask/memory-limits.txt only go down (AGENTS.md): the check against the
+  # base commit (.github/scripts/ratchet-limits.py) fails when one rose or went.
+  # The merge queue's run sees a maintainer's approval posted after the last push. Read-only token,
+  # no secrets, like every job here.
+  ratchets:
+    name: Limits only go down
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: No limit raised
+        if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          MERGE_GROUP_REF: ${{ github.event.merge_group.head_ref }}
+        run: python3 .github/scripts/ratchet-limits.py
 
   # The packages whose tests this run needs, for `test` (.github/scripts/test-selection.sh). Only
   # tests are narrowed: lint, the wasm build, licences and the schema check run whole every time.
@@ -225,12 +377,21 @@ jobs:
           LABELS: ${{ toJSON(github.event.pull_request.labels.*.name) }}
           PLATFORMS: ${{ inputs.platforms }}
         run: .github/scripts/test-selection.sh >> "$GITHUB_OUTPUT"
+      # Timer waits and ignored tests carry their reasons. Runs on the whole workspace every time
+      # (reuses the xtask already built above, #2289).
+      - name: Test hygiene
+        run: cargo run --locked -q -p xtask -- test-hygiene
+      # Every image and font file has a row in ATTRIBUTION.md.
+      - name: Attribution rows
+        run: cargo run --locked -q -p xtask -- attribution
 
   plan:
     name: Platforms
     runs-on: ubuntu-latest
     outputs:
       os: ${{ steps.os.outputs.os }}
+      ios: ${{ steps.apps.outputs.ios }}
+      android: ${{ steps.apps.outputs.android }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -242,6 +403,22 @@ jobs:
           LABELS: ${{ toJSON(github.event.pull_request.labels.*.name) }}
           PLATFORMS: ${{ inputs.platforms }}
         run: echo "os=$(.github/scripts/platforms.sh)" >> "$GITHUB_OUTPUT"
+      # Whether the `ios` and `android` jobs run: they read it, and so does `Tests pass`, to tell a
+      # job meant to skip from one that should have run.
+      - id: apps
+        env:
+          IOS: >-
+            ${{ github.event_name == 'push'
+            || (github.event_name == 'workflow_dispatch' && inputs.platforms != 'linux')
+            || contains(github.event.pull_request.labels.*.name, 'ci:macos')
+            || contains(github.event.pull_request.labels.*.name, 'ci:full') }}
+          ANDROID: >-
+            ${{ github.event_name == 'push'
+            || (github.event_name == 'workflow_dispatch' && inputs.platforms != 'linux')
+            || contains(github.event.pull_request.labels.*.name, 'ci:full') }}
+        run: |
+          echo "ios=$IOS" >> "$GITHUB_OUTPUT"
+          echo "android=$ANDROID" >> "$GITHUB_OUTPUT"
 
   test:
     needs: [plan, select]
@@ -252,19 +429,114 @@ jobs:
       # The release build runs nightly; `ci:full` asks for it before merging.
       release-build: ${{ contains(github.event.pull_request.labels.*.name, 'ci:full') }}
 
+  # The tests that run GDAL or DuckDB, with both installed (#2644). Elsewhere they skip without the
+  # program, so here RUSTGIS_REQUIRE_GDAL and RUSTGIS_REQUIRE_DUCKDB make a missing one fail them
+  # instead (`test_runs` in rustgis-data). The `test` job installs neither and keeps covering what a
+  # user without them sees. It runs the whole of rustgis-data and rustgis-engine, which hold those
+  # tests, when the run tests either; otherwise its steps skip and it passes. Whole on purpose: a
+  # filter on test names would miss a new test named otherwise, and with the programs installed
+  # other tests take the paths a user with them gets (a geodatabase read through GDAL when the
+  # built-in reader can't). It runs beside `test`, so it costs runner time, not the run's length.
+  programs:
+    name: GDAL and DuckDB
+    needs: select
+    runs-on: ubuntu-latest
+    env:
+      RUSTFLAGS: -D warnings -C linker=clang -C link-arg=-fuse-ld=mold
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      RUSTGIS_REQUIRE_GDAL: "1"
+      RUSTGIS_REQUIRE_DUCKDB: "1"
+      # GDAL comes from the runner's packages (RustGIS needs 3.8 or later; the install step prints
+      # the version). DuckDB's command line program is pinned by checksum.
+      DUCKDB_VERSION: 2.0.1
+      DUCKDB_SHA256: b676268be4d39e4e41a904442c9796c9914e645cc085c7505f048f2c992b5eca
+    steps:
+      - id: scope
+        env:
+          PACKAGES: ${{ needs.select.outputs.packages }}
+        run: |
+          if [ "$PACKAGES" = --workspace ] || grep -qE '(^| )-p rustgis-(data|engine)( |$)' <<<"$PACKAGES"; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "Neither rustgis-data nor rustgis-engine is tested in this run; skipping."
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        if: steps.scope.outputs.run == 'true'
+        with:
+          persist-credentials: false
+      - name: Install GDAL and DuckDB
+        if: steps.scope.outputs.run == 'true'
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends mold gdal-bin
+          curl -fsSLo "$RUNNER_TEMP/duckdb.tar.gz" \
+            "https://github.com/duckdb/duckdb/releases/download/v$DUCKDB_VERSION/duckdb-cli-linux-amd64.tar.gz"
+          echo "$DUCKDB_SHA256  $RUNNER_TEMP/duckdb.tar.gz" | sha256sum -c -
+          mkdir "$RUNNER_TEMP/duckdb"
+          tar -xzf "$RUNNER_TEMP/duckdb.tar.gz" -C "$RUNNER_TEMP/duckdb" duckdb
+          echo "$RUNNER_TEMP/duckdb" >> "$GITHUB_PATH"
+          # DuckDB Spatial, which every query loads, installed now so a download that fails says so here.
+          "$RUNNER_TEMP/duckdb/duckdb" -c "INSTALL spatial; LOAD spatial;"
+          ogrinfo --version
+          "$RUNNER_TEMP/duckdb/duckdb" --version
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        if: steps.scope.outputs.run == 'true'
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        if: steps.scope.outputs.run == 'true'
+        with:
+          # Only main saves the cache (see test-rust.yml).
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2
+        if: steps.scope.outputs.run == 'true'
+        with:
+          tool: cargo-nextest@0.9.151
+      - name: Clear the previous test report
+        if: steps.scope.outputs.run == 'true'
+        run: rm -f target/nextest/ci/junit.xml
+      - name: Tests
+        if: steps.scope.outputs.run == 'true'
+        run: cargo nextest run -p rustgis-data -p rustgis-engine --locked --profile ci
+      # As in test-rust.yml: a test that passed only on a retry goes in the summary, and on a push to
+      # main to the `flaky` job. `test` skips these tests, so only this job can see them.
+      - name: Flaky tests
+        id: flaky
+        if: ${{ !cancelled() && steps.scope.outputs.run == 'true' }}
+        run: |
+          .github/scripts/flaky-tests.sh target/nextest/ci/junit.xml > flaky-programs.txt
+          if [ -s flaky-programs.txt ]; then
+            echo "found=true" >> "$GITHUB_OUTPUT"
+            echo "::warning::Tests that passed only on a retry with GDAL and DuckDB: see the job summary."
+            {
+              echo "### Flaky tests (GDAL and DuckDB)"
+              echo
+              echo "These failed and then passed on a retry, so the run did not fail. Each is a bug to fix."
+              echo
+              sed 's/^/- `/; s/$/`/' flaky-programs.txt
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: Keep the flaky tests' names
+        if: ${{ !cancelled() && steps.flaky.outputs.found == 'true' && github.event_name == 'push' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: flaky-programs
+          path: flaky-programs.txt
+          retention-days: 1
+
   # A test that failed and then passed on a retry (.config/nextest.toml) on a push to main gets an
   # issue, or a comment on its open one: a retry hides a flaky test from the run, not from us. A
   # pull request only lists them in the test jobs' summaries. Like nightly.yml's report, it writes
   # issues and runs none of the repository's code.
   flaky:
     name: Flaky tests
-    needs: test
+    needs: [test, programs]
     if: ${{ !cancelled() && github.event_name == 'push' && github.repository == 'opengeos/RustGIS' }}
     runs-on: ubuntu-latest
     permissions:
       issues: write
     steps:
-      # One file a runner, flaky-<runner>.txt, each line a test ("<binary> <test>").
+      # One file a runner (and flaky-programs.txt from `programs`), each line a test ("<binary> <test>").
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           pattern: flaky-*
@@ -295,24 +567,17 @@ jobs:
   # The check to require before merging, so the list of required checks needn't follow the jobs
   # above (a runner that only a label adds, a job added later). It fails if any of them failed or
   # was cancelled. A skipped job passes only when it was meant to skip: `ios` and `android` skip
-  # unless their conditions below hold (the same as on the jobs), and every other job always runs.
+  # unless `plan` says they run, and every other job always runs.
   tests_pass:
     name: Tests pass
-    needs: [lint, wasm, ios, android, licenses, schema, plan, select, test]
+    needs: [lint, wasm, ios, android, licenses, schema, rows, deferrals, ratchets, plan, select, test, programs]
     if: ${{ always() }}
     runs-on: ubuntu-latest
     steps:
       - env:
           NEEDS: ${{ toJSON(needs) }}
-          RUNS_IOS: >-
-            ${{ github.event_name == 'push'
-            || (github.event_name == 'workflow_dispatch' && inputs.platforms != 'linux')
-            || contains(github.event.pull_request.labels.*.name, 'ci:macos')
-            || contains(github.event.pull_request.labels.*.name, 'ci:full') }}
-          RUNS_ANDROID: >-
-            ${{ github.event_name == 'push'
-            || (github.event_name == 'workflow_dispatch' && inputs.platforms != 'linux')
-            || contains(github.event.pull_request.labels.*.name, 'ci:full') }}
+          RUNS_IOS: ${{ needs.plan.outputs.ios }}
+          RUNS_ANDROID: ${{ needs.plan.outputs.android }}
         run: |
           set -euo pipefail
           meant_to_run() {

@@ -52,12 +52,53 @@ pub fn read(bytes: &[u8], name: &str, sheet: Option<&str>, opts: &CsvOptions) ->
     let g = grid(bytes, sheet)?;
     let title = if g.names.len() > 1 { format!("{name} {}", g.pick) } else { name.to_string() };
     let (ds, mut report) = read_rows(&g.headers, &g.rows, 0, &title, opts, Some((&g.dates, &g.phantom_dates)))?;
+    let errors: usize = g.error_cells.iter().sum();
     let rounded: usize = g.rounded_dates.iter().sum();
+    let headings: usize = g.header_error_cells.iter().sum();
+    let fields: Vec<Field> =
+        if errors > 0 || rounded > 0 || headings > 0 { g.headers.iter().map(|h| Field::new(h, FieldType::Text)).collect() } else { vec![] };
+    // A heading that is an error is named by its column letter: the column's name, not its data.
+    if headings > 0 {
+        let what = if headings == 1 {
+            "1 erroneous heading was named by its column letter".to_string()
+        } else {
+            format!("{headings} erroneous headings were named by their column letters")
+        };
+        report.messages.push(format!("{what}, {}", crate::io::named_fields(&fields, &g.header_error_cells)));
+    }
+    if errors > 0 {
+        let what = if errors == 1 { "1 spreadsheet error cell was".to_string() } else { format!("{errors} spreadsheet error cells were") };
+        let message = format!("{what} read as empty, in {}", crate::io::named_fields(&fields, &g.error_cells));
+        // Each error cell's value is read as empty: a value lost.
+        report.messages.push(crate::loss::Note::loss(crate::loss::LossCode::DroppedValue, message));
+        // A row with nothing but error cells is left out whole: a row lost, said on its own.
+        if g.empty_error_rows > 0 {
+            let what = if g.empty_error_rows == 1 {
+                "1 otherwise empty row with error cells was omitted".to_string()
+            } else {
+                format!("{} otherwise empty rows with error cells were omitted", g.empty_error_rows)
+            };
+            report.messages.push(crate::loss::Note::loss(crate::loss::LossCode::DroppedFeature, what));
+        }
+    }
+    if g.empty_phantom_rows > 0 {
+        let what = if g.empty_phantom_rows == 1 {
+            "1 row was omitted, as its only values were serial-60 dates (a day that never was), read as empty".to_string()
+        } else {
+            format!(
+                "{} rows were omitted, as their only values were serial-60 dates (a day that never was), read as empty",
+                g.empty_phantom_rows
+            )
+        };
+        report.messages.push(crate::loss::Note::loss(crate::loss::LossCode::DroppedFeature, what));
+    }
     if rounded > 0 {
-        let fields: Vec<Field> = g.headers.iter().map(|h| Field::new(h, FieldType::Text)).collect();
-        report.messages.push(format!(
-            "{rounded} serial date values were rounded to the nearest microsecond, in {}",
-            crate::io::named_fields(&fields, &g.rounded_dates)
+        report.messages.push(crate::loss::Note::loss(
+            crate::loss::LossCode::ChangedRounded,
+            format!(
+                "{rounded} serial date values were rounded to the nearest microsecond, in {}",
+                crate::io::named_fields(&fields, &g.rounded_dates)
+            ),
         ));
     }
     let others: Vec<&str> = g.names.iter().filter(|n| **n != g.pick).map(String::as_str).take(20).collect();
@@ -82,8 +123,16 @@ struct Grid {
     rows: Vec<Vec<String>>,
     dates: Vec<Option<FieldType>>,
     rounded_dates: Vec<usize>,
+    /// Source cells whose spreadsheet error value became empty text, per source column.
+    error_cells: Vec<usize>,
+    /// Error-valued headings replaced with column letters, per source column.
+    header_error_cells: Vec<usize>,
+    /// Otherwise empty rows with errors, omitted by the existing blank-row rule.
+    empty_error_rows: usize,
     /// Per column that isn't one of dates, the serial-60 cells read as empty.
     phantom_dates: Vec<usize>,
+    /// Rows left out because their only values were serial-60 dates, read as empty.
+    empty_phantom_rows: usize,
 }
 
 fn grid(bytes: &[u8], sheet: Option<&str>) -> Result<Grid> {
@@ -172,36 +221,94 @@ fn grid_unguarded(mut wb: Sheets<Cursor<&[u8]>>, sheet: Option<&str>) -> Result<
     // Serial 60 is the 1900 system's 1900-02-29, a day that never was. A column of dates reads it
     // as one that isn't a date (null, and counted); in a column of other things it is read as
     // empty and counted here, as it would not be text of a day.
+    // Counted for the rows below the heading, each a value read as empty: kept, or left out as
+    // empty when it was all the row held.
     let mut phantom_dates = vec![0usize; w];
-    let mut rows = range.rows().map(|r| {
-        r.iter()
+    let mut error_cells = vec![0usize; w];
+    // Error cells too are counted below the heading only: a title row's error is no cell of the
+    // table.
+    let mut rows = range.rows().enumerate().map(|(row, r)| {
+        let mut errors: Vec<usize> = Vec::new();
+        let mut phantom: Vec<usize> = Vec::new();
+        let cells = r
+            .iter()
             .enumerate()
             .map(|(k, d)| match (d, dates.get(k)) {
+                (Data::Error(_), _) => {
+                    errors.push(k);
+                    String::new()
+                }
                 (Data::DateTime(t), Some(None)) if is_phantom_day(t) => {
-                    if let Some(n) = phantom_dates.get_mut(k) {
-                        *n += 1;
-                    }
+                    phantom.push(k);
                     String::new()
                 }
                 _ => cell(d),
             })
-            .collect::<Vec<String>>()
+            .collect::<Vec<String>>();
+        (row, cells, errors, phantom)
     });
+    let (mut empty_error_rows, mut empty_phantom_rows) = (0, 0);
+    let keep = |(_, cells, _, _): &(usize, Vec<String>, Vec<usize>, Vec<usize>)| cells.iter().any(|c| !c.trim().is_empty());
     // The first row with anything in it names the columns.
-    let headers: Vec<String> = rows.by_ref().find(|r| r.iter().any(|c| !c.trim().is_empty())).unwrap_or_default();
+    let (header_row, headers, _, _) = rows.by_ref().find(keep).unwrap_or_default();
     if headers.is_empty() {
         return Err(DataError::Format(format!("sheet '{pick}' is empty")));
     }
     // Columns without a heading are named by their letter, as the spreadsheet shows them (the
     // range starts at its first column with anything in it).
     let first_col = range.start().map(|(_, c)| c as usize).unwrap_or(0);
+    let source_header = range.rows().nth(header_row);
+    let mut header_error_cells = vec![0usize; w];
     let headers: Vec<String> = headers
         .into_iter()
         .enumerate()
-        .map(|(i, h)| if h.trim().is_empty() { column_letter(first_col + i) } else { h.trim().to_string() })
+        .map(|(i, h)| {
+            if matches!(source_header.and_then(|r| r.get(i)), Some(Data::Error(_)))
+                && let Some(n) = header_error_cells.get_mut(i)
+            {
+                *n = 1;
+            }
+            if h.trim().is_empty() { column_letter(first_col + i) } else { h.trim().to_string() }
+        })
         .collect();
-    let rows: Vec<Vec<String>> = rows.filter(|r| r.iter().any(|c| !c.trim().is_empty())).collect();
-    Ok(Grid { names, pick, headers, rows, dates, rounded_dates, phantom_dates })
+    let rows = rows
+        .inspect(|(_, cells, errors, phantom)| {
+            for k in errors {
+                if let Some(n) = error_cells.get_mut(*k) {
+                    *n += 1;
+                }
+            }
+            // A data row left out whole, below the heading: one whose only values were error
+            // cells, or serial-60 dates, read as empty (one with both is said with the errors).
+            if cells.iter().all(|c| c.trim().is_empty()) {
+                if !errors.is_empty() {
+                    empty_error_rows += 1;
+                } else if !phantom.is_empty() {
+                    empty_phantom_rows += 1;
+                }
+            }
+            for k in phantom {
+                if let Some(n) = phantom_dates.get_mut(*k) {
+                    *n += 1;
+                }
+            }
+        })
+        .filter(keep)
+        .map(|(_, cells, _, _)| cells)
+        .collect();
+    Ok(Grid {
+        names,
+        pick,
+        headers,
+        rows,
+        dates,
+        rounded_dates,
+        error_cells,
+        header_error_cells,
+        empty_error_rows,
+        empty_phantom_rows,
+        phantom_dates,
+    })
 }
 
 /// Check every ZIP member before calamine opens it, without suffix or case filters. ODS
@@ -683,6 +790,7 @@ mod tests {
             assert_eq!(notices.len(), usize::from(rounded), "{serial}: {report:?}");
             if rounded {
                 assert!(notices[0].contains("1 serial date") && notices[0].contains("moment"));
+                assert_eq!(notices[0].loss, Some(crate::loss::LossCode::ChangedRounded));
             }
             if serial == "0.500001" {
                 assert_eq!(ds.fields[0].ty, FieldType::Text);
@@ -711,14 +819,14 @@ mod tests {
         let (ds, report) = book(["45000", "60", "45002"]);
         assert_eq!(ds.fields[0].ty, FieldType::Date);
         assert!(ds.value(1, 0).is_null());
-        assert_eq!(report.unread_dates.as_deref(), Some("1 value isn't a date and was read as empty, in 'a'"));
+        assert_eq!(report.unread_dates.as_ref().map(crate::loss::Note::as_str), Some("1 value isn't a date and was read as empty, in 'a'"));
         // A mixed column (text among the dates) says the same, and keeps the rest as text.
         let (ds, report) = book(["45000", "60", "x"]);
         assert_eq!(ds.fields[0].ty, FieldType::Text);
         // (A row left with nothing in it is skipped, as any empty row is.)
         let seen: Vec<String> = (0..ds.features.len()).map(|r| ds.value(r, 0).to_string()).collect();
         assert_eq!(seen, ["2023-03-15", "x"], "{seen:?}");
-        assert_eq!(report.unread_dates.as_deref(), Some("1 value isn't a date and was read as empty, in 'a'"));
+        assert_eq!(report.unread_dates.as_ref().map(crate::loss::Note::as_str), Some("1 value isn't a date and was read as empty, in 'a'"));
         // Without it, nothing is said.
         let (_, report) = book(["45000", "61", "x"]);
         assert_eq!(report.unread_dates, None);
@@ -739,12 +847,95 @@ mod tests {
         assert_eq!(ds.features.len(), 2);
         assert_eq!(ds.features.iter().filter(|f| f.geometry.is_none()).count(), 1);
         assert!(
-            report.messages.contains(&"1 value in 'wkt' isn't a date and was read as empty, so its row has no geometry".to_string()),
+            report.messages.says(
+                "1 value in 'wkt' isn't a date and was read as empty, so its row has no geometry, or is left out if it held nothing else"
+            ),
             "{:?}",
             report.messages
         );
+        let said = report.messages.iter().find(|m| m.contains("isn't a date")).unwrap();
+        assert_eq!(said.loss, Some(crate::loss::LossCode::DroppedValue));
         let (_, report) = book("POINT (3 4)");
         assert!(!report.messages.iter().any(|m| m.contains("isn't a date")), "{:?}", report.messages);
+        // A row whose only value is serial 60 in the WKT column is left out as empty, and its value
+        // read as empty is said.
+        let phantom = r#"<c s="0"><v>60</v></c>"#;
+        let empty = xlsx(&[("Places", &[&["name", "wkt"], &["a", "POINT (1 2)"], &["", phantom]])]);
+        let mut entries = crate::zip::read(&empty).unwrap();
+        entries.push(("xl/styles.xml".into(), br#"<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><cellXfs count="1"><xf numFmtId="14"/></cellXfs></styleSheet>"#.to_vec()));
+        let opts = CsvOptions { wkt: Some("wkt".into()), ..CsvOptions::default() };
+        let (ds, report) = read(&crate::zip::write(&entries).unwrap(), "places", None, &opts).unwrap();
+        assert_eq!(ds.features.len(), 1);
+        assert!(report.messages.iter().any(|m| m.contains("1 value in 'wkt' isn't a date")), "{:?}", report.messages);
+        let row = report.messages.iter().find(|m| m.contains("row was omitted")).unwrap();
+        assert_eq!(row.loss, Some(crate::loss::LossCode::DroppedFeature));
+        // One above the heading is no data row: nothing of it is said.
+        let above = xlsx(&[("Places", &[&["", phantom], &["name", "wkt"], &["a", "POINT (1 2)"]])]);
+        let mut entries = crate::zip::read(&above).unwrap();
+        entries.push(("xl/styles.xml".into(), br#"<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><cellXfs count="1"><xf numFmtId="14"/></cellXfs></styleSheet>"#.to_vec()));
+        let (ds, report) = read(&crate::zip::write(&entries).unwrap(), "places", None, &opts).unwrap();
+        assert_eq!(ds.features.len(), 1);
+        assert!(!report.messages.iter().any(|m| m.contains("omitted") || m.contains("isn't a date")), "{:?}", report.messages);
+        // Nor is one there with an error cell besides: no row of the data is left out.
+        let error = r#"<c t="e"><v>#DIV/0!</v></c>"#;
+        let mixed = xlsx(&[("Places", &[&[error, phantom], &["name", "wkt"], &["a", "POINT (1 2)"]])]);
+        let mut entries = crate::zip::read(&mixed).unwrap();
+        entries.push(("xl/styles.xml".into(), br#"<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><cellXfs count="1"><xf numFmtId="14"/></cellXfs></styleSheet>"#.to_vec()));
+        let (ds, report) = read(&crate::zip::write(&entries).unwrap(), "places", None, &opts).unwrap();
+        assert_eq!(ds.features.len(), 1);
+        assert!(!report.messages.iter().any(|m| m.contains("omitted") || m.contains("error cell")), "{:?}", report.messages);
+    }
+
+    /// Multiple errors in one column and another column count once each; blank cells don't.
+    #[test]
+    fn error_cells_are_counted_without_changing_other_values() {
+        let error = r#"<c t="e"><v>#DIV/0!</v></c>"#;
+        let book = xlsx(&[("S", &[&["id", "note", "other"], &["7", error, "kept"], &["8", error, error], &["9", "", ""]])]);
+        let (ds, report) = read(&book, "book", None, &CsvOptions::default()).unwrap();
+        assert_eq!(report.messages.texts().collect::<Vec<_>>(), ["3 spreadsheet error cells were read as empty, in 'note', 'other'"]);
+        assert_eq!(report.messages[0].loss, Some(crate::loss::LossCode::DroppedValue));
+        assert_eq!(report.skipped, 0);
+        let attrs: Vec<_> = ds.features.iter().map(|f| f.attrs.clone()).collect();
+        use crate::Value::{Int, Null, Text};
+        assert_eq!(attrs, [vec![Int(7), Null, Text("kept".into())], vec![Int(8), Null, Null], vec![Int(9), Null, Null]]);
+    }
+
+    /// Error headings still use column letters, with the lost heading counted separately.
+    #[test]
+    fn spreadsheet_error_headings_are_reported() {
+        let error = r#"<c t="e"><v>#REF!</v></c>"#;
+        for heading in ["", error] {
+            let book = xlsx(&[("S", &[&["id", heading], &["7", "kept"]])]);
+            let (ds, report) = read(&book, "book", None, &CsvOptions::default()).unwrap();
+            assert_eq!(ds.fields.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["id", "B"]);
+            assert_eq!(ds.features[0].attrs, [crate::Value::Int(7), crate::Value::Text("kept".into())]);
+            let expected = if heading.is_empty() { vec![] } else { vec!["1 erroneous heading was named by its column letter, 'B'"] };
+            assert_eq!(report.messages.texts().collect::<Vec<_>>(), expected);
+        }
+    }
+
+    /// Error-only rows and genuinely blank rows keep their omission behavior, but only the
+    /// former lose source content and need a counted notice.
+    #[test]
+    fn spreadsheet_error_only_rows_are_counted_when_omitted() {
+        let error = r#"<c t="e"><v>#N/A</v></c>"#;
+        for cell in ["", error] {
+            let book = xlsx(&[("S", &[&["id", "note"], &["7", "kept"], &[cell, cell], &["", ""], &["8", ""]])]);
+            let (ds, report) = read(&book, "book", None, &CsvOptions::default()).unwrap();
+            let attrs: Vec<_> = ds.features.iter().map(|f| f.attrs.clone()).collect();
+            use crate::Value::{Int, Null, Text};
+            assert_eq!(attrs, [vec![Int(7), Text("kept".into())], vec![Int(8), Null]]);
+            let expected = if cell.is_empty() {
+                vec![]
+            } else {
+                vec!["2 spreadsheet error cells were read as empty, in 'id', 'note'", "1 otherwise empty row with error cells was omitted"]
+            };
+            assert_eq!(report.messages.texts().collect::<Vec<_>>(), expected);
+            if !expected.is_empty() {
+                use crate::loss::LossCode::{DroppedFeature, DroppedValue};
+                assert_eq!(report.messages.iter().map(|m| m.loss).collect::<Vec<_>>(), [Some(DroppedValue), Some(DroppedFeature)]);
+            }
+        }
     }
 
     #[test]
@@ -772,7 +963,7 @@ mod tests {
         // The header row comes after a blank one; the coordinates are UTM 33N.
         let opts = CsvOptions { crs: crate::raster::Crs::from_epsg(32633), ..CsvOptions::default() };
         let (ds, _) = read(&book, "book", Some("utm"), &opts).unwrap();
-        let e = ds.features[0].geometry.as_ref().unwrap().extent();
+        let e = ds.in_lonlat().unwrap().features[0].geometry.as_ref().unwrap().extent();
         assert!((e.min_x - 15.0).abs() < 0.01 && (e.min_y - 42.0).abs() < 0.05, "{e:?}");
         let (ds, _) = read(&book, "book", Some("Notes"), &CsvOptions::default()).unwrap();
         assert_eq!(ds.geometry_type, crate::GeometryType::None);
@@ -933,6 +1124,23 @@ mod tests {
         assert!(ods::check(xml.as_bytes(), 2, 12).unwrap_err().to_string().contains("too large"));
         let (ds, report) = read(&ods(xml), "book", None, &CsvOptions::default()).unwrap();
         assert_eq!(ds.value(0, 0), &Value::Text("bad  value".into()));
+        assert!(report.messages.is_empty());
+    }
+
+    #[test]
+    fn ods_rejects_malformed_nesting_but_preserves_ordinary_annotated_text() {
+        let book = |content| {
+            ods(&format!(
+                r#"<table:table table:name="S"><table:table-row><table:table-cell office:string-value="message"/></table:table-row><table:table-row><table:table-cell office:value-type="string">{content}</table:table-cell></table:table-row></table:table>"#
+            ))
+        };
+        refused_before_calamine(&book("<office:annotation><office:annotation/></office:annotation>"), "nested annotation");
+        for cell in ["<table:table-cell/>", "<table:covered-table-cell/>"] {
+            refused_before_calamine(&book(cell), "nested cell");
+        }
+        let clean = book("<office:annotation><text:p>note</text:p></office:annotation><text:p><text:span>value</text:span></text:p>");
+        let (ds, report) = read(&clean, "book", None, &CsvOptions::default()).unwrap();
+        assert_eq!(ds.value(0, 0), &Value::Text("value".into()));
         assert!(report.messages.is_empty());
     }
 

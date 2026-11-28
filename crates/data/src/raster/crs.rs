@@ -312,8 +312,9 @@ thread_local! {
 
 /// Whether saving `value` saves a system whose PROJ definition doesn't place points as its WKT
 /// does ([`CustomCrs::wkt_needed`]): an older release reads only the definition, so a saved file
-/// with one requires `crs-wkt`. Written to nowhere to find out, and only when this run has such a
-/// system.
+/// with one requires `crs-wkt`. Serializes `value` to `io::sink()` (when this run has such a
+/// system); kept as a serialization oracle for tests alongside the direct [`Crs::needs_wkt`]
+/// field walks.
 pub fn saves_wkt(value: &impl Serialize) -> bool {
     let table: Vec<std::sync::Arc<CustomCrs>> = custom_table().lock().unwrap_or_else(|e| e.into_inner()).clone();
     if !table.iter().any(|d| d.wkt_needed()) {
@@ -330,7 +331,9 @@ impl TryFrom<SavedCrs> for Crs {
         Ok(match s {
             SavedCrs::LonLat => Crs::LonLat,
             SavedCrs::WebMercator => Crs::WebMercator,
-            SavedCrs::Epsg(e) => Crs::Epsg(e),
+            // A code another variant stands for (4326, 3857 and its aliases), as a file written
+            // by hand or by another program may give it, is that variant, as `from_epsg` gives it.
+            SavedCrs::Epsg(e) => Crs::from_epsg(u32::from(e)).unwrap_or(Crs::Epsg(e)),
             SavedCrs::Proj { proj4, label, wkt } => Crs::custom(CustomCrs { proj4, label, wkt, ..CustomCrs::default() })?,
         })
     }
@@ -495,6 +498,12 @@ impl Crs {
         }
     }
 
+    /// Whether saving this coordinate system requires `crs-wkt` because its PROJ definition
+    /// doesn't place points as its WKT does ([`CustomCrs::wkt_needed`]).
+    pub fn needs_wkt(self) -> bool {
+        matches!(self, Crs::Custom(_)) && self.custom_def().is_some_and(|d| d.wkt_needed())
+    }
+
     /// The coordinate system for an EPSG code, or `None` when it isn't known.
     pub fn from_epsg(code: u32) -> Option<Crs> {
         match code {
@@ -600,6 +609,118 @@ impl Crs {
             Crs::Epsg(c) => epsg_proj4(c).is_some_and(geographic_def),
             Crs::Custom(_) => self.custom_def().is_some_and(|d| geographic_def(&d.proj4)),
         }
+    }
+
+    /// Metres per unit of its coordinates: 1 for a system in metres, 0.3048 for one in feet,
+    /// 0.304800609601219 for one in US survey feet; 1 when its conversion gives none (longitude/
+    /// latitude, whose degrees are no length, and Web Mercator) or can't be made (a layer held in
+    /// a system has made it: [`Dataset::hold_in`] converts through it).
+    ///
+    /// [`Dataset::hold_in`]: crate::Dataset::hold_in
+    pub fn metres_per_unit(self) -> f64 {
+        self.unit_and_axes().0
+    }
+
+    /// [`Crs::metres_per_unit`] and [`Crs::axis_directions`] together, from one conversion.
+    pub fn unit_and_axes(self) -> (f64, [(f64, f64); 2]) {
+        let t = self.transformer().ok();
+        let unit = t.as_ref().and_then(|t| t.params().map(|p| p.to_meter)).filter(|m| m.is_finite() && *m > 0.0).unwrap_or(1.0);
+        (unit, t.map_or([(1.0, 0.0), (0.0, 1.0)], |t| t.axis_directions()))
+    }
+
+    /// Which way its coordinates point ([`Transformer::axis_directions`]): east, then north, for
+    /// one whose conversion can't be made (as [`Crs::metres_per_unit`], not one a layer is held in).
+    pub fn axis_directions(self) -> [(f64, f64); 2] {
+        self.unit_and_axes().1
+    }
+
+    /// Whether it is a projection of the whole world whose plane has the antimeridian as a seam
+    /// across it and the poles as lines (cylindrical and pseudocylindrical maps: World Mercator,
+    /// Plate Carrée, Robinson, Equal Earth, Mollweide and the like), by its PROJ method. A place
+    /// there may be a seam's width from its neighbour on the ground, so it isn't one tools work in
+    /// as a plane. Web Mercator is one too.
+    pub fn is_world_projection(self) -> bool {
+        const WORLD: &[&str] = &[
+            "merc",
+            "webmerc",
+            "eqc",
+            "cea",
+            "mill",
+            "gall",
+            "robin",
+            "eqearth",
+            "moll",
+            "eck1",
+            "eck2",
+            "eck3",
+            "eck4",
+            "eck5",
+            "eck6",
+            "wintri",
+            "natearth",
+            "natearth2",
+            "sinu",
+            "hammer",
+            "aitoff",
+            "kav5",
+            "kav7",
+            "wag1",
+            "wag2",
+            "wag3",
+            "wag4",
+            "wag5",
+            "wag6",
+            "wag7",
+            "loxim",
+            "mbtfps",
+            "mbt_s",
+            "goode",
+            "igh",
+            "vandg",
+            "vandg2",
+            "vandg3",
+            "vandg4",
+            "times",
+            "patterson",
+            "putp1",
+            "putp2",
+            "putp3",
+            "putp4p",
+            "putp5",
+            "putp6",
+            "quau",
+            "gins8",
+            "collg",
+            "crast",
+            "denoy",
+            "fahey",
+            "fouc",
+            "gn_sinu",
+            "hatano",
+            "larr",
+            "lask",
+            "nell",
+            "nell_h",
+            "urmfps",
+            "weren",
+            "boggs",
+            "bonne",
+            "comill",
+            "mbtfpq",
+            "fouc_s",
+            "wink1",
+            "wink2",
+        ];
+        let proj4 = match self {
+            Crs::LonLat => return false,
+            Crs::WebMercator => return true,
+            Crs::Epsg(c) => epsg_proj4(c).map(|d| d.to_string()),
+            Crs::Custom(_) => self.custom_def().map(|d| d.proj4.clone()),
+        };
+        // (A method may be written quoted, as PROJ reads it.)
+        proj4.is_some_and(|d| {
+            d.split_whitespace().filter_map(|t| t.strip_prefix("+proj=")).map(|m| m.trim_matches('"')).any(|m| WORLD.contains(&m))
+        })
     }
 
     /// Whether its coordinates are geocentric (X, Y and Z from the Earth's centre), not a map's.
@@ -725,7 +846,13 @@ impl Crs {
     /// semi-major axis isn't the Earth's ([`super::planetary`]). Its longitude/latitude are read as
     /// they are, on the Earth.
     pub fn is_planetary(self) -> bool {
-        self.custom_def().and_then(|d| super::planetary::proj4_axes(&d.proj4)).is_some_and(|(a, _)| super::planetary::off_earth(a))
+        self.planetary_semi_major().is_some()
+    }
+
+    /// The semi-major axis, in metres, of another body's system ([`Crs::is_planetary`]), which
+    /// tells the bodies apart; `None` for the Earth's.
+    pub fn planetary_semi_major(self) -> Option<f64> {
+        self.custom_def().and_then(|d| super::planetary::proj4_axes(&d.proj4)).map(|(a, _)| a).filter(|a| super::planetary::off_earth(*a))
     }
 
     /// A transformer between this system and WGS 84 longitude/latitude, built once a run per
@@ -739,7 +866,7 @@ impl Crs {
             // bundled PROJ definition.
             Crs::Epsg(c) => match epsg_proj4(c) {
                 Some(def) => {
-                    wait_for_grids(self);
+                    wait_for_grids(GridsOf::System(self));
                     note_used(def, || format!("EPSG:{c}"));
                     let t = match epsg_transformer(c) {
                         Some(t) => t,
@@ -752,7 +879,7 @@ impl Crs {
             },
             _ => {
                 let def = self.custom_def().ok_or("an unknown custom coordinate system")?;
-                wait_for_grids(self);
+                wait_for_grids(GridsOf::System(self));
                 note_used(&def.grid_key(), || def.label.clone());
                 def.transformer().map_err(|e| format!("{}: {e}", def.label))
             }
@@ -916,7 +1043,8 @@ fn build_sr(sr: &terrio_crs::SpatialRef) -> Result<Transformer, String> {
     let geographic = sr.is_geographic();
     let lat_first = !geographic && axis.starts_with(['n', 's']);
     let west = axis.chars().take(2).any(|c| c == 'w');
-    let t = Transformer::of(sr, geographic, (lat_first, west))?;
+    let south = !geographic && axis.chars().take(2).any(|c| c == 's');
+    let t = Transformer::of(sr, geographic, (lat_first, west, south))?;
     let centre = t.params().map_or(Coord::new(0.0, 0.0), |p| Coord::new(p.lon_0 + p.prime_meridian, p.lat_0.clamp(-89.0, 89.0)));
     if !t.is_geographic() && t.from_lonlat_unchecked(centre).is_none() {
         return Err("it can't place its own centre".into());
@@ -949,6 +1077,227 @@ fn built() -> &'static std::sync::Mutex<Built> {
 /// The most definitions [`built`] keeps: they come from files and commands, so bounded as the
 /// custom table is. One past it is built each time it is asked for.
 const MAX_BUILT: usize = 4 * MAX_CUSTOM;
+
+/// The direct operation between two systems terrio-crs computes (`cs2cs A B`, but never a
+/// ballpark): a transformation between their datums where the registry has one (DHDN to ETRS89,
+/// SAD69 to SIRGAS 2000), none between two systems on the same datum, and through a common datum
+/// otherwise. Where its best transformation needs a grid RustGIS doesn't have, terrio-crs takes the
+/// next, as PROJ does, and the pair is noted for the missing-grid notice, its grids for download
+/// ([`missing_grids_between`]). Where the datums have no transformation between them but a
+/// ballpark, it has none, and the conversion goes through WGS 84.
+pub(crate) struct DirectOperation {
+    op: terrio_crs::Transformer,
+    /// A geographic target's turn in its unit (360° in grads is 400) and whether its longitude is
+    /// the second coordinate: a longitude is put on the same turn as the one through WGS 84.
+    turn: Option<(f64, bool)>,
+    /// How far, in the target's units, its coordinates may be from those through WGS 84: 5 km
+    /// (0.05°), more than any two transformations between the same datums differ by, and far less
+    /// than a world projection's other edge, where a place on one edge may come back.
+    slack: f64,
+    /// The grids its best transformation needs at the middle of the source's area of use that
+    /// RustGIS doesn't have, those it can download.
+    missing: Vec<MissingGrid>,
+    /// Its pair's key ([`pair_key`]), what its notes are kept under.
+    key: String,
+}
+
+// What it noted and the session hasn't asked for yet is the pair's as it goes (built again when
+// grids arrive), not a system's RustGIS can't name ([`record_warning`]).
+impl Drop for DirectOperation {
+    fn drop(&mut self) {
+        self.flush();
+    }
+}
+
+impl std::fmt::Debug for DirectOperation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "DirectOperation")
+    }
+}
+
+impl DirectOperation {
+    /// Notes what it had to do (a missing grid) under its pair's key ([`record_warning`]).
+    fn flush(&self) {
+        let before = FLUSHING.try_with(|l| l.replace(Some(self.key.clone()))).ok().flatten();
+        self.op.flush_warnings();
+        let _ = FLUSHING.try_with(|l| l.replace(before));
+    }
+
+    /// Coordinates `c` of the source system in the target's, `via` being the place through WGS 84
+    /// (which judges whether it is one: a place past a pole or a world projection's edge, or one
+    /// the target folds, and on which edge or side of the antimeridian it lies). `None` where the
+    /// direct operation can't convert it, or puts it elsewhere than a datum shift from `via`.
+    fn point(&self, c: Coord, via: Coord) -> Option<Coord> {
+        let (x, y) = self.op.transform(c.x, c.y).ok()?;
+        let mut out = Coord::new(x, y);
+        if !out.is_finite() {
+            return None;
+        }
+        if let Some((turn, lat_first)) = self.turn {
+            let (lon, at) = if lat_first { (&mut out.y, via.y) } else { (&mut out.x, via.x) };
+            *lon += turn * ((at - *lon) / turn).round();
+        }
+        ((out.x - via.x).abs() <= self.slack && (out.y - via.y).abs() <= self.slack).then_some(out)
+    }
+}
+
+/// The direct operation between two systems, for a [`super::Reprojection`] to hold: built again
+/// when grids arrive while it is held (a long export), as each system's transformer is.
+pub(crate) struct DirectPair {
+    source: Crs,
+    target: Crs,
+    from: Transformer,
+    to: Transformer,
+    /// The operation as first built, for the grids of generation `built_for`: what every place
+    /// takes, without a lock, until grids arrive.
+    first: std::sync::Arc<DirectOperation>,
+    built_for: u64,
+    /// Built again for the grids there are since, with their generation.
+    again: std::sync::RwLock<Option<(u64, Option<std::sync::Arc<DirectOperation>>)>>,
+}
+
+impl std::fmt::Debug for DirectPair {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "DirectPair({:?} to {:?})", self.source, self.target)
+    }
+}
+
+impl DirectPair {
+    /// The direct operation from `source` to `target`, whose transformers are `from` and `to`;
+    /// `None` when either isn't computed by terrio-crs (longitude/latitude, Web Mercator), is
+    /// another body's, or terrio-crs has no such operation. Notes the pair for the missing-grid
+    /// notice ([`note_used`]) and, on a read that may, waits for its grids first
+    /// ([`waiting_for_grids`]), as asking for a system's transformer does for the system.
+    pub(crate) fn new(source: Crs, target: Crs, from: &Transformer, to: &Transformer) -> Option<DirectPair> {
+        let key = pair_key(from, to)?;
+        wait_for_grids(GridsOf::Pair(source, target));
+        let built_for = grid_generation();
+        let first = direct_operation(source, target, from, to)?;
+        note_used(&key, || format!("{} to {}", source.label(), target.label()));
+        let again = std::sync::RwLock::new(None);
+        Some(DirectPair { source, target, from: from.clone(), to: to.clone(), first, built_for, again })
+    }
+
+    /// [`DirectOperation::point`], by the operation built for the grids there are now: as first
+    /// built until grids arrive (one atomic load), then as built again (a read lock).
+    pub(crate) fn point(&self, c: Coord, via: Coord) -> Option<Coord> {
+        let generation = grid_generation();
+        if generation == self.built_for {
+            return self.first.point(c, via);
+        }
+        let kept =
+            self.again.read().unwrap_or_else(|e| e.into_inner()).as_ref().filter(|(g, _)| *g == generation).map(|(_, op)| op.clone());
+        let op = match kept {
+            Some(op) => op,
+            None => {
+                let op = direct_operation(self.source, self.target, &self.from, &self.to);
+                *self.again.write().unwrap_or_else(|e| e.into_inner()) = Some((generation, op.clone()));
+                op
+            }
+        };
+        op?.point(c, via)
+    }
+}
+
+/// What the direct operation between two systems is noted under for the missing-grid notice
+/// ([`needs_a_missing_grid`]): both systems' keys, which no system's key is. `None` for a system
+/// terrio-crs doesn't compute.
+fn pair_key(from: &Transformer, to: &Transformer) -> Option<String> {
+    let (Kind::Terrio(a), Kind::Terrio(b)) = (&from.kind, &to.kind) else { return None };
+    let (a, b) = (a.key.as_deref()?, b.key.as_deref()?);
+    // The first key's length, so no two pairs' keys run together into the same text (a WKT's key
+    // may hold any character).
+    Some(format!("PAIR {} {a}{b}", a.len()))
+}
+
+/// A direct operation built ([`direct_operation`]).
+struct DirectBuilt {
+    /// The grid generation it was built for.
+    generation: u64,
+    /// Its source and target systems.
+    systems: (Crs, Crs),
+    /// `None` for a pair without one.
+    op: Option<std::sync::Arc<DirectOperation>>,
+}
+
+/// The direct operations built, by their pair's key ([`pair_key`]).
+type Direct = std::collections::HashMap<String, DirectBuilt>;
+
+fn direct() -> &'static std::sync::Mutex<Direct> {
+    static DIRECT: std::sync::OnceLock<std::sync::Mutex<Direct>> = std::sync::OnceLock::new();
+    DIRECT.get_or_init(Default::default)
+}
+
+/// The direct operation from `source` to `target` (their transformers `from` and `to`), built once
+/// a run per pair and again when grids arrive. Building it asks which grids its best transformation
+/// needs at the middle of the source's area of use (else, where it has none or can't hold it, the
+/// target's), as a system's own are asked where its data usually are ([`probe_grid`]): one
+/// missing notes the pair for the missing-grid notice. A place elsewhere whose best
+/// transformation's grid is missing notes it too, once the session asks
+/// ([`needs_a_missing_grid`]).
+fn direct_operation(source: Crs, target: Crs, from: &Transformer, to: &Transformer) -> Option<std::sync::Arc<DirectOperation>> {
+    let key = pair_key(from, to)?;
+    let (Kind::Terrio(a), Kind::Terrio(b)) = (&from.kind, &to.kind) else { return None };
+    let generation = grid_generation();
+    if let Some(d) = direct().lock().unwrap_or_else(|e| e.into_inner()).get(&key)
+        && d.generation == generation
+    {
+        return d.op.clone();
+    }
+    let (f, t) = (a.peek(), b.peek());
+    let op = if f.sr.is_earth() && t.sr.is_earth() { build_direct(&f.sr, &t, source, target, from, &key) } else { None };
+    let mut kept = direct().lock().unwrap_or_else(|e| e.into_inner());
+    if kept.len() < MAX_BUILT || kept.contains_key(&key) {
+        kept.insert(key, DirectBuilt { generation, systems: (source, target), op: op.clone() });
+    }
+    op
+}
+
+/// [`direct_operation`]'s operation, built: from `from_sr` to the system `to` computes.
+fn build_direct(
+    from_sr: &terrio_crs::SpatialRef,
+    to: &Terrio,
+    source: Crs,
+    target: Crs,
+    from: &Transformer,
+    key: &str,
+) -> Option<std::sync::Arc<DirectOperation>> {
+    let options = terrio_crs::TransformOptions { allow_ballpark: Some(false), ..Default::default() };
+    // Its missing grids are noted where its data usually are (below), and at the places it takes
+    // as the session asks ([`needs_a_missing_grid`] flushes them under the pair's key).
+    let op = terrio_crs::Transformer::with_options(from_sr, &to.sr, &options).ok()?.with_warning_handler(record_warning);
+    let turn = to.geographic.then(|| (360.0 / to.unit, to.lat_first));
+    let slack = match to.params.as_ref().filter(|_| !to.geographic) {
+        Some(p) => 5_000.0 / if p.to_meter > 0.0 { p.to_meter } else { 1.0 },
+        None if to.geographic => 0.05 / to.unit,
+        None => 5_000.0,
+    };
+    let at = [source, target].into_iter().find_map(|crs| area_of_use(crs).and_then(|c| from.from_lonlat(c)));
+    let grids = at.and_then(|c| op.best_operation_grids_at(c.x, c.y, 0.0).ok()).unwrap_or_default();
+    if grids.iter().any(|g| !g.available && !g.optional) {
+        let mut needs = needs_grid().lock().unwrap_or_else(|e| e.into_inner());
+        if !needs.iter().any(|d| d == key) {
+            needs.push(key.to_string());
+        }
+    }
+    let missing = grids.into_iter().filter(downloadable).filter_map(|g| Some(MissingGrid { url: g.url?, name: g.name })).collect();
+    Some(std::sync::Arc::new(DirectOperation { op, turn, slack, missing, key: key.to_string() }))
+}
+
+/// The datum grids the direct operation from `source` to `target` needs where the source's data
+/// usually are that RustGIS doesn't have and can download, as [`missing_grids`] gives a system's:
+/// none where either is longitude/latitude or Web Mercator (that is the other's own), or there is
+/// no direct operation.
+pub fn missing_grids_between(source: Crs, target: Crs) -> Vec<MissingGrid> {
+    let (Ok(from), Ok(to)) = (source.transformer(), target.transformer()) else { return Vec::new() };
+    direct_operation(source, target, &from, &to).map(|op| op.missing.clone()).unwrap_or_default()
+}
+
+/// The two systems whose direct operation is noted under `key` ([`DirectPair::new`] notes it), for the
+/// grids it needs; `None` for a key that isn't a pair's, or one not kept.
+pub fn pair_systems(key: &str) -> Option<(Crs, Crs)> {
+    direct().lock().unwrap_or_else(|e| e.into_inner()).get(key).map(|d| d.systems)
+}
 
 /// Transformer `t`, built for `key` while the grids were those of `generation`
 /// ([`grid_generation`]), kept in [`built`] and shared: the first one built is kept, as another
@@ -1093,9 +1442,19 @@ fn downloadable(grid: &terrio_crs::GridUse) -> bool {
         && grid.url.as_deref().is_some_and(|u| u.strip_prefix("https://cdn.proj.org/").is_some_and(|n| n == grid.name))
 }
 
-/// What waits for the datum grids a system needs ([`set_grid_waiter`]): the system, and the read
-/// it waits for (a number of this thread's own), so a read's systems share one wait.
-type GridWaiter = fn(Crs, u64);
+/// What a read waits for the datum grids of ([`wait_for_grids`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GridsOf {
+    /// A system's own, to and from WGS 84 ([`missing_grids`]).
+    System(Crs),
+    /// The direct operation's from one system to another ([`missing_grids_between`]).
+    Pair(Crs, Crs),
+}
+
+/// What waits for the datum grids a system or a pair of systems needs ([`set_grid_waiter`]): what
+/// it waits for, and the read it waits for (a number of this thread's own), so a read's systems
+/// share one wait.
+type GridWaiter = fn(GridsOf, u64);
 
 fn grid_waiter() -> &'static std::sync::RwLock<Option<GridWaiter>> {
     static WAITER: std::sync::RwLock<Option<GridWaiter>> = std::sync::RwLock::new(None);
@@ -1105,8 +1464,8 @@ fn grid_waiter() -> &'static std::sync::RwLock<Option<GridWaiter>> {
 thread_local! {
     /// This thread may wait for datum grids before it transforms ([`waiting_for_grids`]).
     static MAY_WAIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    /// The systems this read has already waited for: each is asked about once.
-    static WAITED: std::cell::RefCell<Vec<Crs>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// The systems and pairs this read has already waited for: each is asked about once.
+    static WAITED: std::cell::RefCell<Vec<GridsOf>> = const { std::cell::RefCell::new(Vec::new()) };
     /// The read on this thread ([`waiting_for_grids`]), counted.
     static READ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
@@ -1126,16 +1485,17 @@ impl Drop for MayWait {
     }
 }
 
-/// Installs what gets the datum grids a system needs before a file in it is read on a thread that
-/// may wait ([`waiting_for_grids`]): the app's download, when its user turned it on. `None` takes
+/// Installs what gets the datum grids a system needs before a file in it is read (or a conversion
+/// between two systems before it is made) on a thread that may wait ([`waiting_for_grids`]): the app's download, when its user turned it on. `None` takes
 /// it away.
 pub fn set_grid_waiter(waiter: Option<GridWaiter>) {
     *grid_waiter().write().unwrap_or_else(|e| e.into_inner()) = waiter;
 }
 
-/// Runs `f`, a read on a thread of its own (never the window's), so that a system it transforms
-/// first gets the datum grids it needs ([`set_grid_waiter`]): its features then land where those
-/// grids put them, not where the next transformation does.
+/// Runs `f`, a read on a thread of its own (never the window's), so that a system it transforms,
+/// or a pair of systems it converts between, first gets the datum grids it needs
+/// ([`set_grid_waiter`]): its features then land where those grids put them, not where the next
+/// transformation does.
 pub fn waiting_for_grids<R>(f: impl FnOnce() -> R) -> R {
     let outer = !MAY_WAIT.try_with(std::cell::Cell::get).unwrap_or(false);
     if outer {
@@ -1153,17 +1513,17 @@ pub(crate) fn not_waiting_for_grids<R>(f: impl FnOnce() -> R) -> R {
     f()
 }
 
-/// Waits for the grids `crs` needs, on a thread that may ([`waiting_for_grids`]), once a read.
-fn wait_for_grids(crs: Crs) {
+/// Waits for the grids `of` needs, on a thread that may ([`waiting_for_grids`]), once a read.
+fn wait_for_grids(of: GridsOf) {
     if !MAY_WAIT.try_with(std::cell::Cell::get).unwrap_or(false) {
         return;
     }
     let first = WAITED
         .try_with(|w| {
             let mut w = w.borrow_mut();
-            let first = !w.contains(&crs);
+            let first = !w.contains(&of);
             if first {
-                w.push(crs);
+                w.push(of);
             }
             first
         })
@@ -1174,7 +1534,7 @@ fn wait_for_grids(crs: Crs) {
     let Some(waiter) = *grid_waiter().read().unwrap_or_else(|e| e.into_inner()) else { return };
     // The waiter asks for transformers itself: not again from inside it.
     let _may = MayWait::set(false);
-    waiter(crs, READ.try_with(std::cell::Cell::get).unwrap_or(0));
+    waiter(of, READ.try_with(std::cell::Cell::get).unwrap_or(0));
 }
 
 /// The middle of the area of use of `crs`: an EPSG code's own, else that of the geographic system
@@ -1303,7 +1663,8 @@ fn build(def: &str) -> Result<Transformer, String> {
     let axis = def.split_whitespace().find_map(|t| t.strip_prefix("+axis=")).unwrap_or("enu");
     let lat_first = axis.starts_with(['n', 's']);
     let west = axis.chars().take(2).any(|c| c == 'w');
-    let t = Transformer::of(&sr, geographic_def(def), (lat_first, west))?;
+    let south = axis.chars().take(2).any(|c| c == 's');
+    let t = Transformer::of(&sr, geographic_def(def), (lat_first, west, south))?;
     // A definition that can't place its own centre (a unit of 0 metres) is no system.
     let centre = t.params().map_or(Coord::new(0.0, 0.0), |p| Coord::new(p.lon_0 + p.prime_meridian, p.lat_0.clamp(-89.0, 89.0)));
     if !t.is_geographic() && t.from_lonlat_unchecked(centre).is_none() {
@@ -1585,6 +1946,8 @@ fn rebuilt(key: &str) -> Option<std::sync::Arc<Terrio>> {
 
 /// A system terrio-crs computes: the transformers to and from longitude/latitude, built once.
 struct Terrio {
+    /// The system itself, for a direct operation to another ([`direct_operation`]).
+    sr: terrio_crs::SpatialRef,
     to_lonlat: terrio_crs::Transformer,
     from_lonlat: terrio_crs::Transformer,
     /// For a projection: WGS 84 longitude/latitude onto its own datum's, and its coordinates back
@@ -1601,6 +1964,8 @@ struct Terrio {
     lat_first: bool,
     /// Its east-west coordinate points west (`+axis=wnu`, `wsu`): -1, else 1.
     lon_sign: f64,
+    /// Its north-south coordinate points south (`+axis=wsu`, `swu`): -1, else 1.
+    lat_sign: f64,
     /// The conversion's parameters (centre, offsets, unit, prime meridian), when it has some.
     params: Option<terrio_crs::ProjParams>,
     /// A world projection whose inverse may go on past its edges ([`WRAPPING`]).
@@ -1973,6 +2338,13 @@ pub fn needs_a_missing_grid(def: &str) -> bool {
         }
     }
     drop(map);
+    // A pair's direct operation ([`pair_key`]), noted under its key.
+    if def.starts_with("PAIR ") {
+        let op = direct().lock().unwrap_or_else(|e| e.into_inner()).get(def).and_then(|d| d.op.clone());
+        if let Some(op) = op {
+            op.flush();
+        }
+    }
     needs_grid().lock().unwrap_or_else(|e| e.into_inner()).iter().any(|d| d == def)
 }
 
@@ -2005,7 +2377,7 @@ impl Transformer {
     /// The transformer between `sr` and WGS 84 longitude/latitude; `geographic` when its
     /// coordinates are degrees. A system on another body than the Earth goes to and from its own
     /// longitude/latitude instead, which is read as it is, on the Earth ([`Crs::is_planetary`]).
-    fn of(sr: &terrio_crs::SpatialRef, geographic: bool, (lat_first, west): (bool, bool)) -> Result<Transformer, String> {
+    fn of(sr: &terrio_crs::SpatialRef, geographic: bool, (lat_first, west, south): (bool, bool, bool)) -> Result<Transformer, String> {
         grids_set_up();
         let wgs84 = terrio_crs::SpatialRef::from_epsg(4326).map_err(|e| e.to_string())?;
         let pair = |to: &terrio_crs::SpatialRef| -> Result<_, String> {
@@ -2042,6 +2414,7 @@ impl Transformer {
         let (wraps, eck4) = (method(&WRAPPING), method(&["eck4"]));
         let unit = if geographic { sr.to_wkt().map_or(1.0, |w| super::wkt::angle_unit_degrees(&w)) } else { 1.0 };
         let t = Terrio {
+            sr: sr.clone(),
             to_lonlat,
             from_lonlat,
             own,
@@ -2049,6 +2422,7 @@ impl Transformer {
             unit,
             lat_first,
             lon_sign: if west { -1.0 } else { 1.0 },
+            lat_sign: if south { -1.0 } else { 1.0 },
             params,
             wraps,
             eck4,
@@ -2189,6 +2563,20 @@ impl Transformer {
         }
     }
 
+    /// Which way its coordinates point: for x, then y, the (east, north) of a step of one along it,
+    /// by the order and direction of its axes (`+axis=wsu`: x west, y south). East, then north,
+    /// for a system without its own.
+    pub fn axis_directions(&self) -> [(f64, f64); 2] {
+        match &self.kind {
+            Kind::Terrio(live) => {
+                let t = &live.first;
+                let (east, north) = ((t.lon_sign, 0.0), (0.0, t.lat_sign));
+                if t.lat_first { [north, east] } else { [east, north] }
+            }
+            _ => [(1.0, 0.0), (0.0, 1.0)],
+        }
+    }
+
     /// The conversion's parameters (method, centre, offsets, unit, prime meridian), for a system
     /// terrio-crs computes that has some.
     pub fn params(&self) -> Option<&terrio_crs::ProjParams> {
@@ -2219,6 +2607,54 @@ impl Transformer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The length of a system's unit, as PROJ 9.9.0 gives its axes' `LENGTHUNIT`
+    /// (`projinfo -o WKT2_2019 EPSG:2227`: "US survey foot",0.304800609601219; EPSG:3361: "foot",
+    /// 0.3048; EPSG:32632: "metre",1).
+    #[test]
+    fn a_systems_unit_has_its_length() {
+        assert!((Crs::Epsg(2227).metres_per_unit() - 0.304_800_609_601_219).abs() < 1e-15);
+        assert!((Crs::Epsg(3361).metres_per_unit() - 0.3048).abs() < 1e-15);
+        assert_eq!(Crs::Epsg(32632).metres_per_unit(), 1.0);
+        assert_eq!(Crs::parse("+proj=utm +zone=32 +datum=WGS84 +units=km").unwrap().metres_per_unit(), 1000.0);
+        assert_eq!(Crs::LonLat.metres_per_unit(), 1.0);
+    }
+
+    /// Which way a system's x and y point, as PROJ 9.9.0 gives its axes (`projinfo -o PROJ
+    /// EPSG:22275`: `+axis=wsu`, x west and y south; EPSG:2065: `+axis=swu`, x south and y west).
+    #[test]
+    fn a_systems_axes_have_their_directions() {
+        assert_eq!(Crs::Epsg(32632).axis_directions(), [(1.0, 0.0), (0.0, 1.0)]);
+        assert_eq!(Crs::Epsg(22275).axis_directions(), [(-1.0, 0.0), (0.0, -1.0)]);
+        assert_eq!(Crs::Epsg(2065).axis_directions(), [(0.0, -1.0), (-1.0, 0.0)]);
+        assert_eq!(Crs::parse("+proj=utm +zone=32 +datum=WGS84 +axis=neu").unwrap().axis_directions(), [(0.0, 1.0), (1.0, 0.0)]);
+    }
+
+    /// World projections, whose planes have the antimeridian as a seam, are told apart from regional
+    /// ones by their method.
+    #[test]
+    fn world_projections_are_told_apart() {
+        for c in [3395, 4087, 32662, 54030, 8857, 54009] {
+            let crs = Crs::parse(&format!("{c}")).or_else(|_| Crs::parse(&format!("ESRI:{c}"))).unwrap();
+            assert!(crs.is_world_projection(), "{c}");
+        }
+        for c in [32632, 2056, 25832, 3035, 31467, 3413] {
+            assert!(!Crs::from_epsg(c).unwrap().is_world_projection(), "{c}");
+        }
+        assert!(Crs::WebMercator.is_world_projection() && !Crs::LonLat.is_world_projection());
+        // PROJ's own spelling of Web Mercator, as a file may give it.
+        assert!(Crs::parse("+proj=webmerc +datum=WGS84 +units=m +no_defs").unwrap().is_world_projection());
+        assert!(Crs::parse("+proj=\"eqc\" +datum=WGS84 +units=m").unwrap().is_world_projection());
+    }
+
+    /// A saved code another variant stands for reads as that variant, so Web Mercator saved as
+    /// `{"Epsg": 3857}` isn't taken for a projected system of its own.
+    #[test]
+    fn a_saved_code_another_variant_stands_for_reads_as_it() {
+        for (code, crs) in [(3857, Crs::WebMercator), (3785, Crs::WebMercator), (4326, Crs::LonLat), (32632, Crs::Epsg(32632))] {
+            assert_eq!(Crs::try_from(SavedCrs::Epsg(code)), Ok(crs), "EPSG:{code}");
+        }
+    }
 
     /// An ESRI code reads as the system the picker offers for it (`ESRI:102033`, as a `.prj` and
     /// the coordinate system boxes name it); one the catalog lacks is refused with its name.
@@ -3153,5 +3589,29 @@ mod tests {
         assert_eq!(crs.label(), "EPSG:11476");
         let p = crs.transformer().unwrap().from_lonlat(Coord::new(-70.6, -33.45)).unwrap();
         assert!((p.x - 351290.3712547213).abs() < 1e-6 && (p.y - 6297679.510189325).abs() < 1e-6, "{p:?}");
+    }
+
+    /// [`Crs::needs_wkt`] matches [`saves_wkt`] without serializing.
+    #[test]
+    fn crs_needs_wkt_matches_saves_wkt() {
+        let grads = r#"GEOGCS["NTF (Paris)",DATUM["Nouvelle_Triangulation_Francaise_Paris",SPHEROID["Clarke 1880 (IGN)",6378249.2,293.466021293627,AUTHORITY["EPSG","7011"]],AUTHORITY["EPSG","6807"]],PRIMEM["Paris",2.33722917,AUTHORITY["EPSG","8903"]],UNIT["grad",0.0157079632679489,AUTHORITY["EPSG","9105"]]]"#;
+        let ntf_grads = crate::raster::wkt::crs_from_wkt(grads).unwrap();
+        let merchich = esri_crs(102144).unwrap();
+        let robinson = esri_crs(54030).unwrap();
+        let custom_proj = Crs::parse("+proj=robin +lon_0=0 +datum=WGS84 +units=m +no_defs").unwrap();
+
+        for (crs, expected) in [
+            (Crs::LonLat, false),
+            (Crs::WebMercator, false),
+            (Crs::Epsg(2056), false),
+            (Crs::Custom(u32::MAX), false),
+            (custom_proj, false),
+            (robinson, false),
+            (ntf_grads, true),
+            (merchich, true),
+        ] {
+            assert_eq!(crs.needs_wkt(), expected, "{crs:?}");
+            assert_eq!(crs.needs_wkt(), saves_wkt(&crs), "{crs:?}");
+        }
     }
 }

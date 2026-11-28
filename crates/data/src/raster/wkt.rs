@@ -301,7 +301,8 @@ pub fn read_wkt_over_code(text: &str, code: u32) -> Option<Result<(Crs, Option<S
         }
     };
     let files_shift = towgs84(geogcs(&root).and_then(|g| g.child("DATUM")));
-    if files_shift.is_none() || Crs::from_epsg(code).is_some_and(|by_code| places_as(text, by_code)) {
+    // A shift that can't be read is said, so the text is read (by the code) to say it.
+    if !unusable_towgs84(&root) && (files_shift.is_none() || Crs::from_epsg(code).is_some_and(|by_code| places_as(text, by_code))) {
         return None;
     }
     Some(read_tree(&root, Some(code), text))
@@ -370,7 +371,21 @@ fn read_tree(root: &Node, code: Option<u32>, text: &str) -> Result<(Crs, Option<
         (Some(note), Some(dropped)) => Some(format!("{note}; {dropped}")),
         (note, dropped) => note.or(dropped),
     };
+    let note = match unusable_towgs84(root) {
+        true => {
+            let said = "the file's TOWGS84 isn't 3 or 7 numbers, so it isn't applied and positions may be off by the shift it meant";
+            Some(note.map_or(said.to_owned(), |n| format!("{n}; {said}")))
+        }
+        false => note,
+    };
     Ok((crs, note))
+}
+
+/// Whether the datum of WKT1 system `root` has a `TOWGS84` that [`towgs84`] can't use (not 3 or 7
+/// finite numbers), which is then not applied.
+fn unusable_towgs84(root: &Node) -> bool {
+    let datum = geogcs(root).and_then(|g| g.child("DATUM"));
+    datum.and_then(|d| d.child("TOWGS84")).is_some() && towgs84(datum).is_none()
 }
 
 /// A WKT text as a WKT1 tree, with a grid GDAL gives in its `PROJ4` extension
@@ -417,18 +432,20 @@ fn code_with_shift(crs: Crs) -> Option<u16> {
 /// ([`unapplied`]), or of a bound system without a transformation ([`untransformed`]); `whose`
 /// says whose it is (`the file's`), and `crs` is the system it is read as.
 fn dropped_note(root: &Node, whose: &str, crs: Crs) -> Option<String> {
-    dropped_note_by(root, whose, code_with_shift(crs).map(|code| format!("EPSG:{code}")).as_deref())
+    dropped_note_by(root, whose, || code_with_shift(crs).map(|code| format!("EPSG:{code}")))
 }
 
 /// [`dropped_note`] for a system read by `by`, a code whose own shift to WGS 84 is used in place
-/// of one the file gives that isn't applied, or by none.
-fn dropped_note_by(root: &Node, whose: &str, by: Option<&str>) -> Option<String> {
+/// of one the file gives that isn't applied, or by none. `by` is asked only for a shift that
+/// isn't applied: finding a code's shift can read the whole EPSG catalog, most of what opening a
+/// small file takes.
+fn dropped_note_by(root: &Node, whose: &str, by: impl FnOnce() -> Option<String>) -> Option<String> {
     let datum = geogcs(root).and_then(|g| g.child("DATUM"));
     // On the source's datum, or on the source itself when it has none ([`put_mark`]).
     if let Some(what) = unapplied(datum).or_else(|| mark(Some(root), UNAPPLIED)) {
         let what = clip(&what);
         // Read by a code whose own shift is applied in its place: off by the difference.
-        return Some(match by {
+        return Some(match by() {
             Some(code) => format!(
                 "{whose} {what} isn't applied; {code}'s own shift to WGS 84 is used in its place, so positions may be off by the difference between the two"
             ),
@@ -449,7 +466,7 @@ pub fn unapplied_note(text: &str, crs: Crs) -> Option<String> {
 /// [`unapplied_note`] for a system read by PROJ definition `def`, named `name` (an Esri code), whose
 /// own shift to WGS 84, when it has one, is used in place of the one the text gives.
 pub(crate) fn unapplied_note_beside(text: &str, name: &str, def: &str) -> Option<String> {
-    let by = bundled_shift(def).is_some_and(|s| s.iter().any(|v| *v != 0.0)).then_some(name);
+    let by = || bundled_shift(def).is_some_and(|s| s.iter().any(|v| *v != 0.0)).then(|| name.to_owned());
     dropped_note_by(&tree(text).ok()?, "the definition's", by)
 }
 
@@ -482,8 +499,19 @@ fn read_root(root: &Node, code: Option<u32>, text: &str) -> Result<(Crs, Option<
     // transformation of its EPSG code, as in PROJ and GDAL. The code is used only when the two
     // place points alike.
     let files_shift = towgs84(geogcs(root).and_then(|g| g.child("DATUM")));
-    if files_shift.is_none() || places_as(text, by_code) {
-        return Ok((by_code, projection_note(root, by_code).map(str::to_owned)));
+    // Without a shift, a code is read as itself, except Web Mercator: GDAL 1's EPSG:900913 without
+    // its `PROJ4` extension is Mercator on the WGS 84 ellipsoid, as PROJ reads it, not on Web
+    // Mercator's sphere.
+    if (files_shift.is_none() && by_code != Crs::WebMercator) || places_as(text, by_code) {
+        let note = projection_note(root, by_code).map(str::to_owned);
+        // A shift the file gives on a datum whose code has none (WGS 84's) is none for PROJ
+        // either, so the file's is set aside: said, as the file asks for it.
+        let set_aside = files_shift.is_some_and(|s| s.iter().any(|v| *v != 0.0)) && code_with_shift(by_code).is_none();
+        if set_aside {
+            let said = format!("the file's own shift to WGS 84 is set aside, as EPSG:{code} has none, as in PROJ");
+            return Ok((by_code, Some(note.map_or(said.clone(), |n| format!("{n}; {said}")))));
+        }
+        return Ok((by_code, note));
     }
     // A system that can't be read from its parameters is still read by its EPSG code, with the
     // code's shift in place of the file's, which is said.
@@ -504,13 +532,18 @@ fn read_root(root: &Node, code: Option<u32>, text: &str) -> Result<(Crs, Option<
 /// WGS 84 that is its code's transformation then reads as the code. Only there: the text RustGIS
 /// writes for some codes approximates them away from it (Guam's projection, EPSG:3993, 1.5 cm at
 /// 0.1°) and is read back as the code; and a shift on WGS 84 itself, which a WGS 84 or Web
-/// Mercator code's file may give, is none for PROJ 9.8.1 anywhere.
+/// Mercator code's file may give, is none for PROJ anywhere. Web Mercator, which has no area of
+/// use to take the centre of, is compared at 10°E 45°N.
 pub(crate) fn places_as(text: &str, crs: Crs) -> bool {
     let (Ok(file), Ok(code)) = (super::crs::transformer_of_wkt(text), super::crs::not_waiting_for_grids(|| crs.transformer())) else {
         return false;
     };
     let centre = match crs {
         Crs::Epsg(c) => super::crs::area_centre(c),
+        // Away from the equator, where Web Mercator's sphere and an ellipsoid's Mercator (World
+        // Mercator, or GDAL 1's EPSG:900913 without its `PROJ4` extension, as PROJ reads it) are
+        // 21 km apart at 45°; at the origin they meet.
+        Crs::WebMercator => Some(rustgis_geom::Coord::new(10.0, 45.0)),
         _ => None,
     }
     .unwrap_or(rustgis_geom::Coord::new(0.0, 0.0));
@@ -2385,7 +2418,9 @@ const ELLIPSOIDS: &[(&str, &str, f64)] = &[
     ("sphere", "Sphere", 0.0),
 ];
 
-/// The radius of the sphere with the area of the ellipsoid of axes `a` and `b` (PROJ's `+R_A`).
+/// The radius of the sphere with the area of the ellipsoid of axes `a` and `b` (PROJ's `+R_A`):
+/// `a √(q_p / 2)`, with `q_p` the authalic `q` at the pole, as in Snyder, *Map Projections: A
+/// Working Manual*, USGS Professional Paper 1395 (1987), for the radius of the authalic sphere.
 fn authalic_radius(a: f64, b: f64) -> f64 {
     let e2 = 1.0 - (b / a).powi(2);
     let e = e2.sqrt();
@@ -2827,6 +2862,28 @@ pub(crate) mod tests {
     const GEOG_4326: &str = r#"GEOGCS["GCS_WGS_1984",DATUM["D_WGS_1984",SPHEROID["WGS_1984",6378137.0,298.257223563]],PRIMEM["Greenwich",0.0],UNIT["Degree",0.0174532925199433]]"#;
     const ESRI_3857: &str = r#"PROJCS["WGS_1984_Web_Mercator_Auxiliary_Sphere",GEOGCS["GCS_WGS_1984",DATUM["D_WGS_1984",SPHEROID["WGS_1984",6378137.0,298.257223563]],PRIMEM["Greenwich",0.0],UNIT["Degree",0.0174532925199433]],PROJECTION["Mercator_Auxiliary_Sphere"],PARAMETER["False_Easting",0.0],PARAMETER["False_Northing",0.0],PARAMETER["Central_Meridian",0.0],PARAMETER["Standard_Parallel_1",0.0],PARAMETER["Auxiliary_Sphere_Type",0.0],UNIT["Meter",1.0]]"#;
     const ESRI_32631: &str = r#"PROJCS["WGS_1984_UTM_Zone_31N",GEOGCS["GCS_WGS_1984",DATUM["D_WGS_1984",SPHEROID["WGS_1984",6378137.0,298.257223563]],PRIMEM["Greenwich",0.0],UNIT["Degree",0.0174532925199433]],PROJECTION["Transverse_Mercator"],PARAMETER["False_Easting",500000.0],PARAMETER["False_Northing",0.0],PARAMETER["Central_Meridian",3.0],PARAMETER["Scale_Factor",0.9996],PARAMETER["Latitude_Of_Origin",0.0],UNIT["Meter",1.0]]"#;
+
+    /// A `TOWGS84` that isn't 3 or 7 numbers isn't applied, which is said, also where an EPSG
+    /// code comes with the text; a usable one says nothing of it.
+    #[test]
+    fn an_unusable_towgs84_is_said() {
+        let with = |shift: &str| GEOG_4326.replace(r#"DATUM["D_WGS_1984","#, &format!(r#"DATUM["D_WGS_1984",TOWGS84[{shift}],"#));
+        let said = |note: Option<String>| note.is_some_and(|n| n.contains("TOWGS84 isn't 3 or 7 numbers"));
+        for bad in ["1,2,3,4,5", "1,2", "1,2,3,4,5,6,7,8"] {
+            let (_, note) = read_wkt(&with(bad)).unwrap();
+            assert!(said(note.clone()), "{bad}: {note:?}");
+            let over = read_wkt_over_code(&with(bad), 4326).map(|r| r.unwrap());
+            assert!(over.as_ref().is_some_and(|(crs, note)| *crs == Crs::LonLat && said(note.clone())), "{bad}: {over:?}");
+        }
+        for good in ["1,2,3", "1,2,3,0,0,0,0", "0,0,0"] {
+            let (_, note) = read_wkt(&with(good)).unwrap();
+            assert!(!said(note.clone()), "{good}: {note:?}");
+            if let Some((_, note)) = read_wkt_over_code(&with(good), 4326).map(|r| r.unwrap()) {
+                assert!(!said(note.clone()), "{good}: {note:?}");
+            }
+        }
+        assert!(read_wkt(GEOG_4326).unwrap().1.is_none());
+    }
 
     #[test]
     fn esri_names() {
@@ -4839,11 +4896,21 @@ pub(crate) mod tests {
         let nad27 = r#"GEOGCS["NAD27",DATUM["North_American_Datum_1927",SPHEROID["Clarke 1866",6378206.4,294.978698213898],TOWGS84[0,0,0,0,0,0,0]],PRIMEM["Greenwich",0],UNIT["degree",0.0174532925199433],AUTHORITY["EPSG","4267"]]"#;
         let def = crs_from_wkt(nad27).unwrap().custom_def().unwrap();
         assert!(def.proj4.contains("+towgs84=0,0,0,0,0,0,0"), "{}", def.proj4);
-        // A WGS 84 code needs no shift: it is kept with a shift of zero, not with another.
+        // A WGS 84 code needs no shift: it is kept with a shift of zero, without a word.
         let utm = format!(r#"{},AUTHORITY["EPSG","32631"]]"#, ESRI_32631.strip_suffix(']').unwrap());
         let towgs84 = |t: &str| utm.replace("298.257223563]]", &format!("298.257223563],{t}]"));
-        assert_eq!(crs_from_wkt(&towgs84("TOWGS84[0,0,0]")), Ok(Crs::Epsg(32631)));
-        assert!(matches!(crs_from_wkt(&towgs84("TOWGS84[1,2,3]")), Ok(Crs::Custom(_))));
+        assert_eq!(read_wkt(&towgs84("TOWGS84[0,0,0]")), Ok((Crs::Epsg(32631), None)));
+        // Nor with another: a shift on WGS 84 itself is none. PROJ 9.9.0 reads this text as a
+        // bound CRS and transforms it to EPSG:4326 without the shift (conda-forge PROJ 9.9.0 with
+        // pyproj 3.8.0 built on it, network off: `Transformer.from_crs(CRS.from_wkt(text),
+        // "EPSG:4326", always_xy=True).transform(500000, 5000000)` is 3°E 45.1534772°N), as
+        // EPSG:32631 does.
+        // The file's shift is set aside, which is said.
+        let (crs, note) = read_wkt(&towgs84("TOWGS84[1,2,3]")).unwrap();
+        assert_eq!(crs, Crs::Epsg(32631));
+        assert_eq!(note.as_deref(), Some("the file's own shift to WGS 84 is set aside, as EPSG:32631 has none, as in PROJ"));
+        let ll = Crs::Epsg(32631).transformer().unwrap().to_lonlat(Coord::new(500_000.0, 5_000_000.0)).unwrap();
+        assert!((ll.x - 3.0).abs() < 1e-9 && (ll.y - 45.153_477_2).abs() < 1e-7, "{ll:?}");
     }
 
     /// Another body's system with an EPSG code (the Earth's) is read from its parameters, not as
@@ -5072,12 +5139,29 @@ pub(crate) mod tests {
             assert!(metres_apart(ll, Coord::new(60.0, 45.0)) < 0.001, "{ll:?}");
         }
         // Another shift: GDAL's `PROJ4` extension (`+nadgrids=@null` on Web Mercator's sphere) is
-        // what PROJ 9.8.1 reads in place of the WKT, so it stays Web Mercator (pyproj 3.8.0 places
-        // it as EPSG:3857); without the extension, the shift is the file's own.
+        // what PROJ 9.9.0 reads in place of the WKT, so it stays Web Mercator (it places it as
+        // EPSG:3857); without the extension, the shift is the file's own.
         let shifted = google.replace("TOWGS84[0,0,0,0,0,0,0]", "TOWGS84[1,2,3,0,0,0,0]");
         assert_eq!(crs_from_wkt(&shifted), Ok(Crs::WebMercator));
         let shifted = without_proj4_extension(&shifted).unwrap();
         assert!(matches!(crs_from_wkt(&shifted), Ok(Crs::Custom(_))), "{:?}", crs_from_wkt(&shifted));
+        // Without the extension it is Mercator on the WGS 84 ellipsoid, as PROJ 9.9.0 reads it
+        // (conda-forge PROJ 9.9.0 with pyproj 3.8.0 built on it, network off:
+        // `Transformer.from_crs(CRS.from_wkt(text), "EPSG:4326", always_xy=True)` puts
+        // 6 679 169.4476 m E, 5 621 521.4862 m N at 60°E 45.1923152°N, with a shift, a shift of
+        // zero or none), not Web Mercator's sphere (45°N).
+        let unshifted = without_proj4_extension(google).unwrap().replace(",TOWGS84[0,0,0,0,0,0,0]", "");
+        assert!(!unshifted.contains("TOWGS84") && !unshifted.contains("EXTENSION"), "{unshifted}");
+        for text in [without_proj4_extension(google).unwrap(), shifted, unshifted] {
+            assert_ne!(crs_from_wkt(&text), Ok(Crs::WebMercator), "{text}");
+            let ll = crs_from_wkt(&text)
+                .unwrap()
+                .transformer()
+                .unwrap()
+                .to_lonlat(Coord::new(6_679_169.447_596_414, 5_621_521.486_192_066))
+                .unwrap();
+            assert!((ll.y - 45.192_315).abs() < 1e-4, "{ll:?}");
+        }
         // A system named and projected as Web Mercator stays Web Mercator, and a shift its file
         // gives is said to be set aside.
         let esri = ESRI_3857.replace("6378137.0,298.257223563]]", "6378137.0,298.257223563],TOWGS84[1,2,3]]");

@@ -49,6 +49,30 @@ impl Drop for Installed {
     }
 }
 
+/// Makes the run on this thread stop also once `stop` is set, its progress counted as before,
+/// until the guard is dropped: for a caller with a stop of its own (a map frame no longer
+/// wanted), so that a reader's long loops that only look at Cancel see it too.
+pub fn also_stop_when(stop: Arc<std::sync::atomic::AtomicBool>) -> Installed {
+    struct Either(Option<Arc<dyn Probe>>, Arc<std::sync::atomic::AtomicBool>);
+    impl Probe for Either {
+        fn cancelled(&self) -> bool {
+            self.1.load(std::sync::atomic::Ordering::Relaxed) || self.0.as_ref().is_some_and(|p| p.cancelled())
+        }
+        fn begin(&self, total: u64) {
+            if let Some(p) = &self.0 {
+                p.begin(total);
+            }
+        }
+        fn advance(&self, n: u64) {
+            if let Some(p) = &self.0 {
+                p.advance(n);
+            }
+        }
+    }
+    let before = CURRENT.with(|c| c.borrow().clone());
+    install(Some(Arc::new(Either(before, stop))))
+}
+
 /// Starts counting a step of `total` items for the progress.
 pub fn begin(total: usize) {
     CURRENT.with(|c| {
@@ -73,7 +97,7 @@ pub fn step(n: usize) -> Result<()> {
 
 /// Runs a nested writer without resetting or advancing its source's scan count. Cancellation
 /// still reaches every writer check; dropping the guard restores the source probe on errors too.
-pub(crate) fn without_counting<T>(run: impl FnOnce() -> T) -> T {
+pub fn without_counting<T>(run: impl FnOnce() -> T) -> T {
     struct CancelOnly(Arc<dyn Probe>);
     impl Probe for CancelOnly {
         fn cancelled(&self) -> bool {
@@ -101,14 +125,17 @@ pub(crate) mod tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-    /// A probe that counts, and is cancelled when told or (with `after`) once that many items
-    /// were counted.
+    /// A probe that counts, and is cancelled when told, (with `after`) once that many items
+    /// were counted, or (with `after_checks`) once asked that many times, for a loop that only
+    /// checks.
     #[derive(Default)]
     pub(crate) struct Counted {
         pub(crate) cancel: AtomicBool,
         pub(crate) done: AtomicU64,
         pub(crate) total: AtomicU64,
         pub(crate) after: Option<u64>,
+        pub(crate) after_checks: Option<u64>,
+        pub(crate) checks: AtomicU64,
     }
 
     impl Counted {
@@ -120,7 +147,10 @@ pub(crate) mod tests {
 
     impl Probe for Counted {
         fn cancelled(&self) -> bool {
-            self.cancel.load(Ordering::Relaxed) || self.after.is_some_and(|n| self.done.load(Ordering::Relaxed) >= n)
+            let asked = self.checks.fetch_add(1, Ordering::Relaxed);
+            self.cancel.load(Ordering::Relaxed)
+                || self.after.is_some_and(|n| self.done.load(Ordering::Relaxed) >= n)
+                || self.after_checks.is_some_and(|n| asked >= n)
         }
         fn begin(&self, total: u64) {
             self.total.store(total, Ordering::Relaxed);
@@ -152,5 +182,18 @@ pub(crate) mod tests {
         }
         assert!(check().is_ok());
         assert!(step(1).is_ok(), "the guard put back no probe");
+        // A stop of the caller's own stops the run too, and the progress still reaches the probe.
+        let p = Arc::new(Counted::default());
+        let _g = install(Some(p.clone()));
+        let stop = Arc::new(AtomicBool::new(false));
+        {
+            let _also = also_stop_when(stop.clone());
+            begin(4);
+            step(1).unwrap();
+            stop.store(true, Ordering::Relaxed);
+            assert!(matches!(check(), Err(DataError::Cancelled)));
+        }
+        assert_eq!((p.done.load(Ordering::Relaxed), p.total.load(Ordering::Relaxed)), (1, 4));
+        assert!(check().is_ok(), "the caller's stop is gone with its guard");
     }
 }

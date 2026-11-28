@@ -1,4 +1,4 @@
-//! Budget for feature allocations retained by undo and redo snapshots.
+//! Budget for feature allocations retained by live data, Undo/Redo and queued readers.
 use crate::{Project, Step, notice_text::NoticeText};
 use rustgis_data::{Coord, Feature, Features, Geometry, Value};
 use std::{
@@ -15,6 +15,33 @@ type Key = Weak<Vec<Feature>>;
 /// The allocation identities in a snapshot. The project keeps the corresponding rows alive.
 pub(crate) type Allocations = Vec<Key>;
 
+/// Weak registrations let the budget count a queued reader without keeping its rows alive.
+#[derive(Clone, Default)]
+pub(crate) struct Readers(Arc<Mutex<Vec<Weak<Allocations>>>>);
+
+/// Kept beside a reader's strong row snapshots, through queueing, execution and replay.
+#[derive(Clone)]
+pub(crate) struct ReadRows {
+    _allocations: Arc<Allocations>,
+}
+
+impl Readers {
+    /// Records identities only; preparing a reader never visits feature contents.
+    pub(crate) fn retain(&self, allocations: Allocations) -> ReadRows {
+        let allocations = Arc::new(allocations);
+        let mut readers = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        readers.retain(|reader| reader.strong_count() > 0);
+        readers.push(Arc::downgrade(&allocations));
+        ReadRows { _allocations: allocations }
+    }
+
+    fn allocations(&self) -> Allocations {
+        let mut readers = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        readers.retain(|reader| reader.strong_count() > 0);
+        readers.iter().filter_map(Weak::upgrade).flat_map(|rows| rows.as_ref().clone()).collect()
+    }
+}
+
 pub(crate) struct Budget {
     pub(crate) limit: usize,
     // Command dispatch also runs post-command maintenance, which can record a second step.
@@ -29,9 +56,15 @@ pub(crate) struct Budget {
     room_said: bool,
     // The copies of background edits not landed yet ([`Budget::reserve`]).
     in_flight: Arc<AtomicU64>,
+    // This session's part of what the process holds ([`Budget::publish`]).
+    holding: rustgis_data::memory::Holding,
+    /// What the computer has free now ([`rustgis_data::memory::available`]; tests pass fixed
+    /// amounts). `None`: not known, and only [`Self::memory`] bounds an edit's copy.
+    pub(crate) free: fn() -> Option<u64>,
     // Keeping the weak key prevents address reuse while its estimate is cached, without keeping
     // the rows themselves alive. Copy-on-write gives changed rows a different key.
     estimates: HashMap<usize, (Key, usize)>,
+    readers: Readers,
 }
 
 impl Default for Budget {
@@ -43,14 +76,20 @@ impl Default for Budget {
             memory: rustgis_data::memory::physical(),
             room_said: false,
             in_flight: Arc::default(),
+            holding: rustgis_data::memory::Holding::default(),
+            // Unit tests here don't depend on what else runs; they set it where they test it.
+            free: if cfg!(test) { || None } else { rustgis_data::memory::available },
             estimates: HashMap::new(),
+            readers: Readers::default(),
         }
     }
 }
 
 impl Budget {
     pub(crate) fn clear(&mut self) {
-        self.estimates.clear();
+        let retained: HashSet<_> = self.readers.allocations().iter().map(|key| key.as_ptr() as usize).collect();
+        // Clearing history must not discard the cached measurement of reader-only old rows.
+        self.estimates.retain(|id, (key, _)| retained.contains(id) && key.strong_count() > 0);
         self.said = false;
         self.room_said = false;
     }
@@ -59,11 +98,16 @@ impl Budget {
     /// highest-priority owner, so the estimate falls only once its last snapshot is evicted.
     pub(crate) fn trim(&mut self, live: &Project, undo: &mut Vec<Step>, redo: &mut Vec<Step>) -> Option<NoticeText> {
         let mut seen: HashSet<_> = rows(live).map(|features| features.allocation_key().as_ptr() as usize).collect();
-        let mut used = 0usize;
+        seen.extend(self.readers.allocations().iter().map(|key| key.as_ptr() as usize));
+        // Rasters the open project holds cost history nothing, as its rows don't (#2908).
+        let mut rasters_seen = HashSet::new();
+        raster_bytes(std::iter::once(live), &mut rasters_seen);
+        let mut used = 0u64;
         let undo_protected = usize::from(!undo.is_empty());
         let mut account = |step: &Step| {
-            used = used.saturating_add(self.private_bytes(&step.8, &mut seen));
-            used <= self.limit
+            let rows = self.private_bytes(&step.8, &mut seen) as u64;
+            used = used.saturating_add(rows).saturating_add(raster_bytes(std::iter::once(&step.0), &mut rasters_seen));
+            used <= self.limit as u64
         };
 
         // Work in reverse eviction order. Keep the newest undo even if it alone exceeds the
@@ -91,8 +135,8 @@ impl Budget {
     }
 
     /// What the session holds (#2431 fix 3): the rows of the open project and those only Undo and
-    /// Redo keep, each allocation counted once however many snapshots share it, and the pixels
-    /// and embedded files of their rasters likewise. Rows are estimated as for the budget, from a
+    /// Redo or queued readers keep, each allocation counted once however many snapshots share it,
+    /// and the pixels and embedded files of their rasters likewise. Rows are estimated as for the budget, from a
     /// cache, so this visits allocations, not rows.
     pub(crate) fn held(&mut self, live: &Project, undo: &[Step], redo: &[Step]) -> u64 {
         let mut seen = HashSet::new();
@@ -100,34 +144,64 @@ impl Budget {
         for step in undo.iter().chain(redo) {
             bytes = bytes.saturating_add(self.private_bytes(&step.8, &mut seen));
         }
+        bytes = bytes.saturating_add(self.private_bytes(&self.readers.allocations(), &mut seen));
         let projects = std::iter::once(live).chain(undo.iter().chain(redo).map(|step| &step.0));
-        (bytes as u64).saturating_add(raster_bytes(projects))
+        (bytes as u64).saturating_add(raster_bytes(projects, &mut HashSet::new()))
+    }
+
+    /// Says what the session holds ([`Self::held`]) to the process-wide figure the memory limits
+    /// plan with ([`rustgis_data::memory::planned`], #2431 fix 3), after each command. Copies still
+    /// being made count through their [`Reservation`]s. Nothing is measured where the memory isn't
+    /// known (the browser), as no limit follows it there.
+    pub(crate) fn publish(&mut self, live: &Project, undo: &[Step], redo: &[Step]) {
+        if self.memory.is_some() {
+            let held = self.held(live, undo, redo);
+            self.holding.set(held);
+            // Estimates of rows nothing holds any more go, as `trim` does, which runs only when the
+            // history moves: a command that replaces rows without a step would otherwise leave them.
+            self.estimates.retain(|_, (key, _)| key.strong_count() > 0);
+        }
     }
 
     /// Makes room for an edit that copies `copy` bytes of rows (#2431 fix 3): when what the session
     /// holds, the copies of edits still running in the background and this copy pass the memory
-    /// it plans to use ([`rustgis_data::memory::usable`]), history is set aside until they fit:
-    /// Redo first, farthest first, as the edit clears it anyway, then Undo, oldest first. What is
-    /// set aside is freed just before the edit copies, or given back if it never does
-    /// ([`Session::put_back`](crate::Session)), and counted as held until then. `Err` gives what is held and the memory planned
-    /// for, with the history left as it is, when the copy wouldn't fit even with the history gone.
+    /// it plans to use ([`rustgis_data::memory::usable`]), or the copy passes what the computer has
+    /// free now less [`rustgis_data::memory::margin`] (other programs use the rest), history is set
+    /// aside until they fit. What is set aside counts as free for the copy, before the margin is
+    /// taken off: its memory goes back to RustGIS's allocator, which the copy then reuses, not to
+    /// the system. Copies of other edits still running count against what is free only once they
+    /// have allocated it. Redo is set aside first, farthest first, as the edit clears it anyway,
+    /// then Undo, oldest first. What is set aside is freed just before the edit copies, or given
+    /// back if it never does ([`Session::put_back`](crate::Session)), and counted as held until
+    /// then. `Err` gives what is held and the memory planned for, with the history left as it is,
+    /// when the copy wouldn't fit even with the history gone.
     pub(crate) fn make_room(
         &mut self,
         live: &Project,
         undo: &mut Vec<Step>,
         redo: &mut Vec<Step>,
         copy: u64,
-    ) -> Result<Option<Aside>, (u64, u64)> {
-        let Some(usable) = rustgis_data::memory::usable(self.memory) else { return Ok(None) };
+    ) -> Result<Option<Aside>, NoRoom> {
+        let Some(memory) = self.memory else { return Ok(None) };
+        let Some(usable) = rustgis_data::memory::usable(Some(memory)) else { return Ok(None) };
         let running = self.in_flight.load(Ordering::Relaxed);
-        let fits = |held: u64| held.saturating_add(running).saturating_add(copy) <= usable;
+        let free = (self.free)();
+        let margin = rustgis_data::memory::margin(memory);
         let before = self.held(live, undo, redo);
+        let planned = |held: u64| held.saturating_add(running).saturating_add(copy) <= usable;
+        // What is set aside is added to what is free before the margin is taken off, so it
+        // doesn't make up for less free than the margin.
+        let fits = |held: u64| {
+            planned(held) && free.is_none_or(|free| copy <= free.saturating_add(before.saturating_sub(held)).saturating_sub(margin))
+        };
         if fits(before) {
             return Ok(None);
         }
         let open = self.held(live, &[], &[]);
         if !fits(open) {
-            return Err((open.saturating_add(running), usable));
+            // Said by what refuses it: the memory RustGIS plans to use, or what is free now.
+            let free = if planned(open) { free } else { None };
+            return Err(NoRoom { held: open.saturating_add(running), usable, free });
         }
         let mut aside = Aside::default();
         while !fits(self.held(live, undo, redo)) {
@@ -153,7 +227,18 @@ impl Budget {
     /// background makes, until it lands (and the project holds it) or is abandoned.
     pub(crate) fn reserve(&self, bytes: u64) -> Reservation {
         self.in_flight.fetch_add(bytes, Ordering::Relaxed);
-        Reservation { in_flight: Arc::clone(&self.in_flight), bytes }
+        Reservation { in_flight: Arc::clone(&self.in_flight), bytes, _held: rustgis_data::memory::Holding::of(bytes) }
+    }
+
+    /// Shared with script workers, so their retained inputs stay in the initiating budget.
+    pub(crate) fn readers(&self) -> Readers {
+        self.readers.clone()
+    }
+
+    /// Joins the initiating session's registry without charging a shared copy independently.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn use_readers(&mut self, readers: Readers) {
+        self.readers = readers;
     }
 
     /// The estimated size of `features`' rows: what the first write to them copies while a
@@ -205,10 +290,22 @@ pub(crate) fn free_on_copy(slot: &AsideSlot) -> Box<dyn FnOnce()> {
     Box::new(move || drop(slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take()))
 }
 
+/// Why an edit's copy can't fit even with no history ([`Budget::make_room`]): what RustGIS holds
+/// (the copies still being made included) and the memory it plans to use, and what the computer
+/// has free when that is what refuses it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct NoRoom {
+    pub(crate) held: u64,
+    pub(crate) usable: u64,
+    pub(crate) free: Option<u64>,
+}
+
 /// A background edit's copy, counted as held while it runs ([`Budget::reserve`]).
 pub struct Reservation {
     in_flight: Arc<AtomicU64>,
     bytes: u64,
+    // Counted in what the process holds too, for the limits (#2431), until dropped.
+    _held: rustgis_data::memory::Holding,
 }
 
 impl Drop for Reservation {
@@ -218,9 +315,9 @@ impl Drop for Reservation {
     }
 }
 
-/// The pixels and embedded files of the rasters in `projects`, each shared allocation once.
-fn raster_bytes<'a>(projects: impl Iterator<Item = &'a Project>) -> u64 {
-    let mut seen = HashSet::new();
+/// The pixels and embedded files of the rasters in `projects`, each shared allocation once,
+/// leaving out those already in `seen`.
+fn raster_bytes<'a>(projects: impl Iterator<Item = &'a Project>, seen: &mut HashSet<usize>) -> u64 {
     let mut bytes = 0u64;
     let rasters = projects
         .flat_map(|project| project.maps.iter().chain(project.offline_areas.iter().map(|area| &area.data)))
@@ -316,6 +413,9 @@ mod tests {
         data.push(Some(rustgis_data::Geometry::Point(rustgis_geom::Coord::new(0.0, 0.0))), vec![Value::Text("a".repeat(text_len))]);
         session.map_mut().add_layer(rustgis_map::Layer::new(0, data));
         session.undo_memory.limit = 2 << 10;
+        // What the computer has free is left out unless a test sets it, so tests don't depend on
+        // what else runs.
+        session.undo_memory.free = || None;
         session
     }
 
@@ -403,6 +503,45 @@ mod tests {
         assert!(!session.can_redo(), "only the nearer redo fits");
     }
 
+    /// A project with one 64 × 64 raster (16 KiB of pixels) and no rows.
+    fn raster_session(limit: usize) -> Session {
+        use rustgis_data::raster::{ColorHint, Crs, GeoTransform, Raster};
+        let mut session = Session::new(crate::Project::default());
+        let gt = GeoTransform { origin_x: 0.0, origin_y: 64.0, pixel_width: 1.0, pixel_height: -1.0 };
+        let r = Raster::new("grid", 64, 64, vec![vec![1.0; 64 * 64]], gt, Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap();
+        session.map_mut().add_raster("grid", rustgis_map::raster::RasterLayer::from_path(r, "grid.tif"));
+        session.undo_memory.limit = limit;
+        session.undo_memory.free = || None;
+        session
+    }
+
+    fn paint(session: &mut Session, value: f64) {
+        let square = json!([[1.0, 1.0], [10.0, 1.0], [10.0, 10.0], [1.0, 10.0]]);
+        session.run("raster.editPixels", &json!({"layer": "grid", "polygon": square, "value": value})).unwrap();
+    }
+
+    #[test]
+    fn raster_edits_count_their_pixels_against_the_undo_budget() {
+        // Each step keeps a 16 KiB copy of the pixels: 40 KiB holds two of them, not five (#2908).
+        let mut session = raster_session(40 << 10);
+        let mark = session.notice_mark();
+        for value in 2..7 {
+            paint(&mut session, f64::from(value));
+        }
+        assert_eq!(session.undo_depth(), 2);
+        let notices = session.notices_since(mark);
+        assert_eq!(notices.iter().filter(|n| n.text.contains("older steps are dropped")).count(), 1, "{notices:?}");
+
+        // With room for them all, every step is kept and nothing is said.
+        let mut session = raster_session(1 << 30);
+        let mark = session.notice_mark();
+        for value in 2..7 {
+            paint(&mut session, f64::from(value));
+        }
+        assert_eq!(session.undo_depth(), 5);
+        assert!(!session.notices_since(mark).iter().any(|n| n.text.contains("older steps are dropped")));
+    }
+
     /// Memory planned so the open rows and one copy of them fit with `spare` bytes over,
     /// without the history.
     fn room_for_one_copy(session: &mut Session, spare: u64) -> u64 {
@@ -485,6 +624,52 @@ mod tests {
     }
 
     #[test]
+    fn queued_readers_keep_one_cached_allocation_after_history_is_cleared() {
+        let mut session = session(4096);
+        session.undo_memory.memory = None;
+        let first = session.map().layer_by_name("rows").unwrap().dataset.clone();
+        let second = first.clone();
+        let key = first.features.allocation_key();
+        let size = session.undo_memory.rows_bytes(&first.features);
+        let readers = session.undo_memory.readers();
+        let one = readers.retain(vec![key.clone()]);
+        let two = readers.retain(vec![key.clone(), key.clone()]);
+        assert_eq!(session.undo_memory.held(&session.project, &[], &[]), size, "live and duplicate readers share rows");
+        edit(&mut session, &"b".repeat(4096));
+        session.clear_history();
+        let live = session.map().layer_by_name("rows").unwrap().dataset.features.clone();
+        let live_size = session.undo_memory.rows_bytes(&live);
+        assert!(session.undo_memory.estimates.contains_key(&(key.as_ptr() as usize)), "reader-only size stays cached");
+        assert_eq!(session.undo_memory.held(&session.project, &[], &[]), size + live_size);
+        drop((one, first));
+        assert_eq!(session.undo_memory.held(&session.project, &[], &[]), size + live_size, "another reader still owns the old rows");
+        drop((two, second));
+        assert_eq!(session.undo_memory.held(&session.project, &[], &[]), live_size);
+    }
+
+    #[test]
+    fn queued_reader_rows_cannot_be_evicted_to_admit_an_edit() {
+        let mut session = session(4096);
+        session.undo_memory.memory = None;
+        let snapshot = session.map().layer_by_name("rows").unwrap().dataset.clone();
+        let retained = session.undo_memory.readers().retain(vec![snapshot.features.allocation_key()]);
+        edit(&mut session, &"b".repeat(4096));
+        session.clear_history();
+        let live = session.map().layer_by_name("rows").unwrap().dataset.features.clone();
+        let size = session.undo_memory.rows_bytes(&live);
+        // Room for current rows and their copy, but not the old rows the reader still needs.
+        session.undo_memory.memory = Some(((2 * size + 64) * 4).div_ceil(3) + 4);
+        let p = json!({"layer":"rows", "row":0, "field":"text", "value":"c"});
+        let error = session.run("edit.setValue", &p).unwrap_err();
+        assert!(error.contains("not enough memory to edit rows"), "{error}");
+        assert_eq!(value(&session), &Value::Text("b".repeat(4096)));
+        assert_eq!(session.undo_depth(), 0);
+        drop((retained, snapshot, live));
+        session.run("edit.setValue", &p).unwrap();
+        assert_eq!(value(&session), &Value::Text("c".into()));
+    }
+
+    #[test]
     fn redo_goes_before_undo_to_make_room() {
         let mut session = session(4096);
         session.undo_memory.limit = 1 << 30;
@@ -516,6 +701,7 @@ mod tests {
         session.run("layer.addDataText", &json!({"fileName": "calc.csv", "text": text})).unwrap();
         session.undo_memory.limit = 1 << 30;
         session.undo_memory.memory = None;
+        session.undo_memory.free = || None;
         for t in ["b", "c"] {
             session.run("edit.setValue", &json!({"table": "calc", "row": 0, "field": "t", "value": t.repeat(4096)})).unwrap();
         }
@@ -664,7 +850,8 @@ mod tests {
         let mark = session.notice_mark();
         session.run("layer.addDataText", &json!({"fileName": "third.csv", "text": "a\n1\n"})).unwrap();
         let notices = session.notices_since(mark);
-        assert!(notices.iter().any(|n| n.text.contains("(3 before editing calc)")), "{notices:?}");
+        assert!(notices.iter().any(|n| n.text.contains("background edit of calc is dropped (3 Undo or Redo steps)")), "{notices:?}");
+        assert!(!notices.iter().any(|n| n.text.contains("make room")), "{notices:?}");
         assert_eq!(session.undo_depth(), 2, "only the two later steps");
     }
 
@@ -729,6 +916,87 @@ mod tests {
         assert!(err.contains("nothing selected"), "{err}");
         assert_eq!(session.undo_depth(), 2, "Move that changes nothing keeps the history");
         assert!(!session.notices_since(mark).iter().any(|n| n.text.contains("make room")));
+    }
+
+    /// After each command a session says what it holds to the process-wide figure the memory
+    /// limits plan with, and takes it back when dropped; a background copy counts until it is
+    /// dropped; where the memory isn't known nothing is measured (#2431).
+    #[test]
+    fn a_session_says_what_it_holds_for_the_limits() {
+        let mut session = session(4096);
+        session.undo_memory.memory = Some(1 << 40);
+        edit(&mut session, "b");
+        let held = session.undo_memory.held(&session.project, &session.undo, &session.redo);
+        assert!(held > 4096, "{held}");
+        assert_eq!(session.undo_memory.holding.bytes(), held);
+        let copy = session.undo_memory.reserve(1 << 20);
+        assert_eq!(copy._held.bytes(), 1 << 20, "a copy being made is counted");
+        drop(copy);
+        // Unknown memory: what was said stays as it was, and nothing is measured.
+        let mut unknown = self::session(4096);
+        unknown.undo_memory.memory = None;
+        edit(&mut unknown, "c");
+        assert_eq!(unknown.undo_memory.holding.bytes(), 0);
+    }
+
+    /// The computer's free memory bounds an edit's copy too, when other programs use most of it
+    /// (#2431): history set aside counts as free for the copy, as the copy reuses its memory; an
+    /// edit whose copy doesn't fit in what is free even then is refused, saying so.
+    #[test]
+    fn an_edit_fits_in_what_the_computer_has_free() {
+        let mut session = session(4096);
+        session.undo_memory.limit = 1 << 30;
+        session.undo_memory.memory = None;
+        for text in ["b", "c"] {
+            edit(&mut session, &text.repeat(4096));
+        }
+        // Plenty planned for (1 TiB), but only the margin and a little free.
+        session.undo_memory.memory = Some(1 << 40);
+        session.undo_memory.free = || Some(rustgis_data::memory::margin(1 << 40) + 64);
+        let mark = session.notice_mark();
+        edit(&mut session, "d");
+        assert!(session.undo_depth() < 3, "older steps were dropped for the copy");
+        assert!(session.notices_since(mark).iter().any(|n| n.text.contains("make room")));
+        // Nothing free beyond the margin and no history to set aside: refused, saying why.
+        session.clear_history();
+        session.undo_memory.free = || Some(rustgis_data::memory::margin(1 << 40));
+        let err = session.run("edit.setValue", &json!({"layer": "rows", "row": 0, "field": "text", "value": "e"})).unwrap_err();
+        assert!(err.contains("the computer has only about") && err.contains("as other programs"), "{err}");
+        assert_eq!(value(&session), &Value::Text("d".into()), "nothing changed");
+        // Less free than the margin: steps set aside make room only beyond it, so an edit that
+        // fits in them alone is refused, with the history left as it is.
+        for text in ["f", "g"] {
+            session.undo_memory.memory = None;
+            edit(&mut session, &text.repeat(4096));
+        }
+        session.undo_memory.memory = Some(1 << 40);
+        session.undo_memory.free = || Some(rustgis_data::memory::margin(1 << 40) - (1 << 20));
+        let depth = session.undo_depth();
+        let err = session.run("edit.setValue", &json!({"layer": "rows", "row": 0, "field": "text", "value": "h"})).unwrap_err();
+        assert!(err.contains("the computer has only about"), "{err}");
+        assert_eq!(session.undo_depth(), depth, "the history is left as it is");
+        assert_eq!(value(&session), &Value::Text("g".repeat(4096)), "nothing changed");
+    }
+
+    /// Undo and Redo copy no rows and aren't checked (they are registered as `.view()`, so they
+    /// don't count as edits): they run when even one copy of the active layer doesn't fit, as the
+    /// way back from an edit (#2431).
+    #[test]
+    fn undo_and_redo_run_when_an_edit_would_not_fit() {
+        let mut session = session(4096);
+        session.undo_memory.limit = 1 << 30;
+        session.undo_memory.memory = None;
+        for text in ["b", "c"] {
+            edit(&mut session, &text.repeat(4096));
+        }
+        session.active_layer = Some(session.map().layer_by_name("rows").unwrap().id);
+        session.undo_memory.memory = Some(4);
+        assert!(session.run("edit.setValue", &json!({"layer": "rows", "row": 0, "field": "text", "value": "d"})).is_err());
+        session.run("edit.undo", &json!({})).unwrap();
+        assert_eq!(value(&session), &Value::Text("b".repeat(4096)));
+        session.run("edit.redo", &json!({})).unwrap();
+        assert_eq!(value(&session), &Value::Text("c".repeat(4096)));
+        assert_eq!((session.undo_depth(), session.can_redo()), (2, false));
     }
 
     #[test]

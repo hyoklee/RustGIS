@@ -18,6 +18,7 @@ pub mod graticule;
 pub mod label_by;
 pub mod layout;
 pub mod lod;
+pub mod look;
 pub mod palette;
 pub mod paths;
 pub mod planets;
@@ -26,8 +27,10 @@ pub mod projection;
 pub mod qgis;
 pub mod raster;
 pub mod report;
+mod row_boxes;
 pub mod rows;
 pub mod shadow;
+pub mod shapes;
 pub mod slots;
 pub mod source;
 pub use slots::{LayerRole, Slot, SlotPos, TileRole};
@@ -43,9 +46,11 @@ pub use color::{Ramp, RampGroup, Rgba};
 pub use diagram::{DiagramCategory, DiagramKind, DiagramLabel, DiagramSettings, DiagramSize};
 pub use globe::{Globe, Projection};
 pub use raster::{RasterDefaults, RasterLayer, RasterRenderer, RasterStyle, Resampling, Stretch};
+pub use shapes::Shapes;
 pub use symbology::{
-    ClassMethod, Classer, FontName, Glyph, LabelBackground, LabelClass, LabelKey, LabelMatcher, LabelPlacement, Labeling, LineCap,
-    LineJoin, LineMark, LineMarkers, LineStroke, Marker, MarkerRotation, Picture, Placements, Renderer, SquareSide, SquareTo, Symbol,
+    ClassMethod, Classer, FontName, Glyph, LabelBackground, LabelClass, LabelGuide, LabelKey, LabelMatcher, LabelPlacement, Labeling,
+    LineCap, LineJoin, LineMark, LineMarkers, LineStroke, Marker, MarkerRotation, Picture, Placements, Renderer, SquareSide, SquareTo,
+    Symbol,
 };
 pub use tiles::{TileKind, TileLayer};
 
@@ -152,37 +157,16 @@ pub struct Unreadable {
     pub rows: usize,
     /// What it says of values in date fields that weren't dates, read as null
     /// ([`rustgis_data::source::unread_dates_note`]).
-    pub dates: Option<String>,
+    pub dates: Option<rustgis_data::loss::Note>,
     /// What it says of date-times rounded to the microsecond
     /// ([`rustgis_data::source::rounded_dates_note`]).
-    pub rounded: Option<String>,
+    pub rounded: Option<rustgis_data::loss::Note>,
     /// Other reader diagnostics, already qualified by their source. Date diagnostics stay in
     /// their typed fields above so consumers can describe what an export did to them once.
-    pub messages: Vec<String>,
-    /// `messages` contains the source's Z/M loss diagnostic. An export can keep that more
+    pub messages: rustgis_data::loss::Notes,
+    /// `messages` contains the source's Z/M loss diagnostic (a note with `dropped.zm`). An export can keep that more
     /// specific report instead of also emitting its generic already-dropped-Z/M warning.
     pub zm_noted: bool,
-}
-
-/// Recognizes only diagnostics produced by the common Z/M formatter and the two positive
-/// GDAL conversion templates. Unknown/custom wording cannot suppress an export warning.
-fn reader_noted_zm(note: &str) -> bool {
-    if note == rustgis_data::zm_note(None) {
-        return true;
-    }
-    if let Some(count) = note.split_once(' ').and_then(|(n, _)| n.parse::<u64>().ok())
-        && count > 0
-        && note == rustgis_data::zm_note(Some(count))
-    {
-        return true;
-    }
-    let Some((_, detail)) = note.strip_prefix("GDAL: '").and_then(|n| n.rsplit_once("' ")) else { return false };
-    ["declares", "contains"].into_iter().any(|verb| {
-        detail
-            .strip_prefix(&format!("{verb} Z or M coordinates on "))
-            .and_then(|n| n.strip_suffix(" source feature(s); conversion keeps only XY coordinates"))
-            .is_some_and(|n| n == "an unknown number of" || n.parse::<u64>().is_ok_and(|count| count > 0 && n == count.to_string()))
-    })
 }
 
 /// A layer: a dataset drawn with a renderer and labels.
@@ -323,12 +307,18 @@ pub struct Layer {
     /// Shared, like the features: an undo snapshot or other copy of the layer doesn't copy it.
     #[serde(skip)]
     projected: std::sync::Arc<Vec<Option<Geometry>>>,
+    /// Whether the projected geometry is the layer's own rows, read in place (`projected` then
+    /// empty): on a map in the system it holds them in, which draws every place as it is, so no
+    /// copy is made ([`Layer::projected_in`]).
+    #[serde(skip)]
+    projected_own: bool,
     /// The active Mercator display level; full projection stays lazy for interaction.
     #[serde(skip)]
     display: Option<std::sync::Arc<lod::Display>>,
-    /// Recent unsuccessful display attempts, keyed by their geometry, level and budget inputs.
+    /// Recent unsuccessful display attempts, keyed by their geometry, level and budget inputs,
+    /// with why each made no level.
     #[serde(skip)]
-    display_rejected: Vec<lod::Rejected>,
+    display_rejected: Vec<(lod::Rejected, lod::Refused)>,
     /// Recent display levels, shared by snapshots and bounded together with `thinned`.
     #[serde(skip)]
     display_levels: Vec<std::sync::Arc<lod::Display>>,
@@ -350,6 +340,34 @@ pub struct Layer {
     /// The coordinate system the cache was projected from ([`Dataset::coord_crs`]).
     #[serde(skip)]
     projected_crs: Option<Crs>,
+    /// Its geometry in longitude/latitude for the globe, when held in another system
+    /// ([`Layer::lonlat_in`]): a slot of its own, so the globe and a flat projection (hit-testing,
+    /// snapping) don't evict each other.
+    #[serde(skip)]
+    lonlat: LonLatCopy,
+    /// How many of a held layer's features have a place that can't be given in
+    /// longitude/latitude, found as it was last converted there (the globe's copy, frames that
+    /// read it there: [`Layer::unplaced`]).
+    #[serde(skip)]
+    unplaced: Unplaced,
+    /// How many its flat projection's drawing left out ([`Layer::projected_in`]): none on a map
+    /// in its own system, which draws every place as it is. Kept apart from `unplaced`, so the
+    /// globe and the flat map each say what they leave out, whichever drew last.
+    #[serde(skip)]
+    flat_unplaced: Unplaced,
+    /// Its extent in longitude/latitude as last worked out ([`Layer::extent`]): converting every
+    /// place of a layer held in another system takes long enough not to do it each frame.
+    #[serde(skip)]
+    extent_cache: ExtentCache,
+    /// A grid of its rows' boxes in its own coordinates, as last made ([`Layer::rows_touching`]).
+    #[serde(skip)]
+    row_boxes: row_boxes::Cache,
+    /// Whether its projected or longitude/latitude copy was used since the map was detached for a
+    /// drawing ([`Map::detach_reads`]): what an export drew, and so can say of itself.
+    /// Hit-testing and snapping use them too, but on the live map, which no export reads this
+    /// from.
+    #[serde(skip)]
+    drawn: DrawnBy,
     /// Allocation identities and byte totals, shared with render snapshots without retaining rows.
     #[serde(skip)]
     view_memory: view_memory::Cache,
@@ -372,6 +390,75 @@ fn next_layer_instance() -> u64 {
 }
 
 impl Layer {
+    /// Whether saving this layer serializes a [`rustgis_data::raster::Crs`] requiring `crs-wkt`.
+    /// Exhaustively destructured so any new `Crs`-bearing field forces an explicit decision.
+    pub fn needs_wkt(&self) -> bool {
+        let Self {
+            id: _,
+            name: _,
+            visible: _,
+            dataset,
+            renderer: _,
+            labels: _,
+            transparency: _,
+            min_scale: _,
+            max_scale: _,
+            definition_query: _,
+            time: _,
+            selection: _,
+            expanded: _,
+            selectable: _,
+            graphics: _,
+            blend: _,
+            mask: _,
+            display_filters: _,
+            aggregation: _,
+            extrusion: _,
+            line_strokes: _,
+            fill_layers: _,
+            no_fill: _,
+            hidden_fills: _,
+            stroke_levels: _,
+            marker_rotation: _,
+            diagram: _,
+            symbol_by: _,
+            size_by: _,
+            reference_scale: _,
+            priority: _,
+            design: _,
+            raster: _,
+            source,
+            postgis: _,
+            gpkg: _,
+            synced: _,
+            connection: _,
+            anonymous: _,
+            instance_id: _,
+            replacement_rev: _,
+            projected: _,
+            projected_own: _,
+            display: _,
+            display_rejected: _,
+            display_levels: _,
+            projected_extents: _,
+            projected_vertices: _,
+            thinned: _,
+            projected_rev: _,
+            projected_for: _,
+            projected_crs: _,
+            lonlat: _,
+            unplaced: _,
+            flat_unplaced: _,
+            extent_cache: _,
+            row_boxes: _,
+            drawn: _,
+            view_memory: _,
+            geometry_kinds: _,
+            geometry_rev: _,
+        } = self;
+        dataset.needs_wkt() || source.as_ref().is_some_and(source::SourceLayer::needs_wkt)
+    }
+
     /// Identifies this live layer, independently of its reusable map-local ID.
     pub fn instance_id(&self) -> u64 {
         self.instance_id
@@ -493,6 +580,60 @@ impl Layer {
         moved
     }
 
+    /// Reopens a source whose contents a command deliberately replaced. Its new header is
+    /// authoritative; retain aliases for unchanged columns, but discard the old window before
+    /// any new rows can be paired with it. Obsolete label moves are reset with a counted note,
+    /// including on failed reopening. External source changes still use strict validation.
+    pub fn refresh_replaced_source(&mut self) -> Result<(), String> {
+        let Some(source) = &mut self.source else { return Ok(()) };
+        let moved: usize = std::iter::once(&self.labels.default).chain(&self.labels.classes).map(|class| class.moved.len()).sum();
+        self.labels.default.moved.clear();
+        self.labels.classes.iter_mut().for_each(|class| class.moved.clear());
+        let reopened = source.reopen();
+        if moved > 0 {
+            source.saw_read_notes(&[format!("{moved} saved label move(s) reset: replacement data may reuse feature ids").into()]);
+        }
+        if let Err(error) = reopened {
+            self.touch_replacement();
+            self.install(Vec::new());
+            return Err(error);
+        }
+        if let Some(info) = source.info() {
+            let removed: Vec<_> = self
+                .dataset
+                .fields
+                .iter()
+                .filter(|saved| !info.fields.iter().any(|fresh| fresh.name == saved.name))
+                .map(|field| field.name.clone())
+                .collect();
+            self.dataset.fields = info
+                .fields
+                .iter()
+                .map(|fresh| {
+                    self.dataset
+                        .fields
+                        .iter()
+                        .find(|saved| saved.name == fresh.name && saved.ty == fresh.ty)
+                        .cloned()
+                        .unwrap_or_else(|| fresh.clone())
+                })
+                .collect();
+            self.dataset.geometry_type = info.geometry_type;
+            self.dataset.crs = info.coordinate_system();
+            self.dataset.zm_dropped = info.zm_dropped;
+            if !removed.is_empty() {
+                let count = removed.len();
+                let columns = if count == 1 { "column" } else { "columns" };
+                let names = removed.iter().take(5).map(|name| format!("'{}'", name.escape_debug())).collect::<Vec<_>>().join(", ");
+                let more = if count > 5 { format!(" and {} more", count - 5) } else { String::new() };
+                source.saw_read_notes(&[format!("the replaced source no longer has {count} saved {columns}: {names}{more}").into()]);
+            }
+        }
+        self.touch_replacement();
+        self.install(Vec::new());
+        Ok(())
+    }
+
     /// The dataset, streamed, raster and time-following Zarr addresses used to read this layer
     /// again, in that order. Local paths are included; database origins stay password-free.
     pub fn addresses_mut(&mut self) -> impl Iterator<Item = &mut String> {
@@ -546,6 +687,7 @@ impl Layer {
             connection: String::new(),
             anonymous: false,
             projected: Default::default(),
+            projected_own: false,
             display: None,
             display_rejected: Vec::new(),
             display_levels: Vec::new(),
@@ -555,6 +697,12 @@ impl Layer {
             projected_rev: u64::MAX,
             projected_for: String::new(),
             projected_crs: None,
+            lonlat: LonLatCopy::default(),
+            unplaced: Unplaced::default(),
+            flat_unplaced: Unplaced::default(),
+            extent_cache: ExtentCache::default(),
+            row_boxes: Default::default(),
+            drawn: DrawnBy::default(),
             geometry_rev: 0,
             view_memory: Default::default(),
             geometry_kinds: Default::default(),
@@ -604,15 +752,28 @@ impl Layer {
         self.source.is_some()
     }
 
+    /// How many features the layer has: a layer read in place has its source's total (`None` when
+    /// the source doesn't say, or isn't open yet), any other the features it holds. A definition
+    /// query doesn't change it.
+    pub fn feature_count(&self) -> Option<u64> {
+        match &self.source {
+            Some(src) => src.info().and_then(|i| i.count),
+            None => Some(self.dataset.features.len() as u64),
+        }
+    }
+
     /// Keeps a streamed layer's features up with the view (longitude/latitude): takes a finished
     /// read, and starts one when the view has moved beyond what was read. With `block`, reads in
     /// place and waits (for exports). Returns whether a read is still running.
     pub fn sync_source(&mut self, view: &Extent, block: bool) -> bool {
-        self.sync_source_with(view, block, &rustgis_data::query::Env::default())
+        self.sync_source_with(view, None, block, &rustgis_data::query::Env::default())
     }
 
-    /// Updates the source window, using the page when its definition query depends on it.
-    fn sync_source_with(&mut self, view: &Extent, block: bool, env: &rustgis_data::query::Env) -> bool {
+    /// Updates the source window, using the page when its definition query depends on it. `own`
+    /// is the view in map units with the map's system: taken when the source, once open, is in
+    /// that system and tests its features against a box there
+    /// (`FeatureSource::reads_own_box`).
+    fn sync_source_with(&mut self, view: &Extent, own: Option<&MapView<'_>>, block: bool, env: &rustgis_data::query::Env) -> bool {
         let Some(src) = &mut self.source else { return false };
         if !src.is_open() {
             // Opened once after a project loads; a failure is kept, not retried every frame.
@@ -627,23 +788,39 @@ impl Layer {
                 return src.is_pending();
             }
         }
-        // A project that lists no fields for a streamed layer (one written by another app, which
-        // can't know which columns the reader takes) gets the source's: reads keep the attributes
-        // in that order, and a renderer on a field finds it.
-        if self.dataset.fields.is_empty()
-            && let Some(info) = self.source.as_ref().and_then(|s| s.info())
-        {
-            self.dataset.fields = info.fields.clone();
-        }
         if let Some(info) = self.source.as_ref().and_then(|s| s.info()) {
-            let mut fields = self.dataset.fields.clone();
-            if let Err(error) = self.date_fields_from_source(&mut fields, &info.fields, info.format) {
-                if let Some(source) = &mut self.source {
-                    source.error = Some(error);
+            match self.fields_from_source(&info.fields, info.format) {
+                Ok(fields) => {
+                    let note = self.added_source_fields_note(&fields);
+                    self.dataset.fields = fields;
+                    if let Some(source) = &mut self.source {
+                        if source.schema_refused {
+                            source.clear_error();
+                            source.reread();
+                        }
+                        if let Some(note) = note {
+                            source.saw_read_notes(&[note]);
+                        }
+                    }
                 }
-                return false;
+                Err(error) => {
+                    // Hide a refused window without losing its feature-id selection. Taking
+                    // the parked vector avoids copying it again on each refused frame.
+                    let mut selected = Vec::new();
+                    if let Some(source) = &mut self.source {
+                        selected = std::mem::take(&mut source.saved_selection);
+                        source.schema_refused = true;
+                        source.error = Some(error);
+                    }
+                    selected.extend(self.selection.iter().filter_map(|row| self.dataset.features.row(*row)).map(|feature| feature.id()));
+                    self.selection.clear();
+                    self.install(Vec::new());
+                    if let Some(source) = &mut self.source {
+                        source.saved_selection = selected;
+                    }
+                    return false;
+                }
             }
-            self.dataset.fields = fields;
         }
         // An opened source's dropped Z or M values, for a project saved without the mark. Added to,
         // not replaced: a source that couldn't tell (a check that timed out) mustn't clear a mark the
@@ -658,21 +835,28 @@ impl Layer {
         // A failed read leaves nothing drawn for it (its error shows in Layers), not the
         // previous view's features.
         match src.poll(block) {
-            source::Polled::Done(_, batch) => {
-                src.saw_unread_dates(&batch.unread_dates, &batch.rounded_dates);
-                src.saw_null_text(&batch.null_text);
+            source::Polled::Done(window, batch) => {
+                src.saw_unread_dates(&window, &batch.unread_dates, &batch.rounded_dates);
+                src.saw_null_text(&window, &batch.null_text);
+                src.saw_not_utf8(&window, &batch.not_utf8);
+                src.saw_read_notes(&batch.notes);
                 self.install(batch.features)
             }
             source::Polled::Failed(_) => self.install(Vec::new()),
             source::Polled::Idle | source::Polled::Waiting => {}
         }
         let Some(src) = &mut self.source else { return false };
-        if let Some(e) = src.wanted(view) {
-            src.start(e, block);
+        // Decided now that the source is open: one opened in this very call (an export waiting for
+        // it) reads in map units from its first window.
+        let own = own.filter(|m| src.reads_own_box() && src.coord_crs() == m.system).map(|m| (m.flat, m.view));
+        if let Some(wanted) = src.wanted_in(view, own) {
+            src.start_wanted(wanted, block);
             match src.poll(block) {
-                source::Polled::Done(_, batch) => {
-                    src.saw_unread_dates(&batch.unread_dates, &batch.rounded_dates);
-                    src.saw_null_text(&batch.null_text);
+                source::Polled::Done(window, batch) => {
+                    src.saw_unread_dates(&window, &batch.unread_dates, &batch.rounded_dates);
+                    src.saw_null_text(&window, &batch.null_text);
+                    src.saw_not_utf8(&window, &batch.not_utf8);
+                    src.saw_read_notes(&batch.notes);
                     self.install(batch.features)
                 }
                 source::Polled::Failed(_) => self.install(Vec::new()),
@@ -712,6 +896,10 @@ impl Layer {
             }
         }
         self.dataset.windowed = true;
+        // Held as the source gives them, in its own system.
+        if let Some(src) = &self.source {
+            self.dataset.held_in = src.coord_crs();
+        }
         if let Some(src) = &mut self.source {
             src.reads = src.reads.wrapping_add(1);
         }
@@ -723,11 +911,12 @@ impl Layer {
         self.touch_geometry();
         if let Some(cache) = self.source.as_mut().and_then(|s| s.ready_cache.take()) {
             self.projected = cache.projected;
+            self.projected_own = cache.own;
             self.projected_extents = cache.extents;
             self.projected_vertices = cache.vertices;
             self.projected_for = cache.key;
-            // A source reads its window in longitude/latitude, and its read projects from there.
-            self.projected_crs = Some(Crs::LonLat);
+            // Projected from the system the source gives its window in.
+            self.projected_crs = Some(cache.crs);
             self.projected_rev = self.geometry_rev;
             let feature_bytes =
                 if padded { rustgis_data::source::memory::features_bytes(&self.dataset.features) } else { cache.feature_bytes };
@@ -747,12 +936,56 @@ impl Layer {
         self.view_memory
             .total(&self.dataset.features, &self.projected, &self.projected_extents, &self.thinned)
             .saturating_add(self.display_levels.iter().map(|d| d.bytes).sum::<usize>())
+            // The globe's copy of a held layer, kept beside the flat projection.
+            .saturating_add(if self.lonlat.fits(self) { self.lonlat.bytes } else { 0 })
     }
 
     /// Every feature of a streamed layer's source (up to the read limit), for tools and for
     /// loading the layer into memory.
     pub fn load_all(&self) -> Result<Dataset, String> {
         self.load_all_counted().map(|(ds, _)| ds)
+    }
+
+    /// Keeps saved aliases and compatible date handling, adopts appended fields, and refuses
+    /// positional reads after columns move, disappear or change type. No source rows are copied.
+    fn fields_from_source(&self, source: &[rustgis_data::Field], format: &str) -> Result<Vec<rustgis_data::Field>, String> {
+        if self.dataset.fields.is_empty() {
+            return Ok(source.to_vec());
+        }
+        let mut fields = self.dataset.fields.clone();
+        self.date_fields_from_source(&mut fields, source, format)?;
+        let mismatch = fields.iter().zip(source).find(|(saved, fresh)| {
+            saved.name != fresh.name || (saved.ty != fresh.ty && !(saved.ty == rustgis_data::FieldType::Text && fresh.ty.is_temporal()))
+        });
+        if fields.len() > source.len() || mismatch.is_some() {
+            let name = mismatch
+                .map(|(saved, _)| saved.name.as_str())
+                .or_else(|| fields.get(source.len()).map(|f| f.name.as_str()))
+                .unwrap_or_default();
+            let advice = if cfg!(not(target_arch = "wasm32")) && self.linked_file().is_some() {
+                "Use Reload Data to reconcile its current columns"
+            } else {
+                "Remove this layer and add its source again to use the current columns"
+            };
+            return Err(format!(
+                "The source's columns no longer match the saved layer at '{name}'; saved fields and settings were kept unchanged. {advice}"
+            ));
+        }
+        fields.extend(source.iter().skip(fields.len()).cloned());
+        Ok(fields)
+    }
+
+    /// Names the first few appended columns once; a project with no saved schema has no change
+    /// to compare, and a repeated view has already adopted the columns.
+    fn added_source_fields_note(&self, fields: &[rustgis_data::Field]) -> Option<rustgis_data::loss::Note> {
+        let saved = self.dataset.fields.len();
+        if saved == 0 || fields.len() <= saved {
+            return None;
+        }
+        let count = fields.len() - saved;
+        let names = fields.iter().skip(saved).take(5).map(|f| format!("'{}'", f.name)).collect::<Vec<_>>().join(", ");
+        let more = if count > 5 { format!(" and {} more", count - 5) } else { String::new() };
+        Some(format!("the source has {count} field(s) not listed in the saved layer, read with: {names}{more}").into())
     }
 
     /// Reconciles source dates with a saved schema before installing any source values.
@@ -777,7 +1010,7 @@ impl Layer {
         }
         if format == "GeoParquet"
             && source.iter().any(|f| f.ty.is_temporal())
-            && (fields.len() != source.len() || fields.iter().zip(source).any(|(saved, fresh)| saved.name != fresh.name))
+            && (fields.len() > source.len() || fields.iter().zip(source).any(|(saved, fresh)| saved.name != fresh.name))
         {
             return Err(
                 "The source's columns don't match this saved layer's fields. Add the data source again to use its current schema.".into()
@@ -833,38 +1066,53 @@ impl Layer {
 
     /// [`Layer::load_all`], with what of the source couldn't be read.
     pub fn load_all_counted(&self) -> Result<(Dataset, Unreadable), String> {
-        let (ds, report, zm_noted) = self.load_all_with_notices()?;
+        self.counted(None)
+    }
+
+    /// [`Layer::load_all_counted`] for a caller that can hold only `budget` bytes of features: a
+    /// larger source is refused with `refusal` ([`rustgis_data::source::materialize_up_to`]).
+    pub fn load_all_counted_up_to(&self, budget: u64, refusal: &str) -> Result<(Dataset, Unreadable), String> {
+        self.counted(Some((budget, refusal)))
+    }
+
+    /// The whole read behind [`Layer::load_all_counted`], within `limit` when given.
+    fn counted(&self, limit: Option<(u64, &str)>) -> Result<(Dataset, Unreadable), String> {
+        let (ds, report) = self.load_all_with_notices(limit)?;
         // materialize also puts the typed date diagnostics in messages. Existing consumers
         // give them their own export wording, so preserve only the other messages here.
-        let date_notes: Vec<_> = report.unread_dates.iter().chain(&report.rounded_dates).map(|n| format!(": {n}")).collect();
+        let date_notes: Vec<_> = report.unread_dates.iter().chain(&report.rounded_dates).map(|n| format!(": {}", n.as_str())).collect();
         let mut seen = std::collections::HashSet::new();
-        let messages = report
+        let messages: rustgis_data::loss::Notes = report
             .messages
             .into_iter()
             .filter(|m| !date_notes.iter().any(|date| m.ends_with(date)))
             .filter(|m| seen.insert(m.clone()))
             .collect();
+        // A Z/M note found by this read too, not only one the source said when it opened.
+        let zm_noted = messages.iter().any(|m| m.loss == Some(rustgis_data::loss::LossCode::DroppedZm));
         Ok((ds, Unreadable { rows: report.skipped, dates: report.unread_dates, rounded: report.rounded_dates, messages, zm_noted }))
     }
 
     /// A whole read with its complete reader report, including messages beyond rows and dates.
     /// Callers decide which opening notices were already shown and which the new read discovered.
     pub fn load_all_reported(&self) -> Result<(Dataset, rustgis_data::ReadReport), String> {
-        self.load_all_with_notices().map(|(ds, report, _)| (ds, report))
+        self.load_all_with_notices(None)
     }
 
-    fn load_all_with_notices(&self) -> Result<(Dataset, rustgis_data::ReadReport, bool), String> {
-        let Some(copy) = self.open_source()? else { return Ok((self.dataset.clone(), rustgis_data::ReadReport::default(), false)) };
-        let (mut ds, mut report) = copy.read_all()?;
-        let mut zm_noted = false;
+    /// Reads the source whole, within `limit` (bytes of features, and the error past them) when
+    /// given, and names and types what is read as the layer does.
+    fn load_all_with_notices(&self, limit: Option<(u64, &str)>) -> Result<(Dataset, rustgis_data::ReadReport), String> {
+        let Some(copy) = self.open_source()? else { return Ok((self.dataset.clone(), rustgis_data::ReadReport::default())) };
+        // Refuse an incompatible header before reading an arbitrarily large source's rows.
+        let fields = copy.info().map(|info| self.fields_from_source(&info.fields, info.format)).transpose()?;
+        let (mut ds, mut report) = copy.read_all_within(limit)?;
         if let Some(info) = copy.info() {
             ds.zm_dropped |= info.zm_dropped;
             for note in &info.notes {
-                let message = format!("{}: {note}", info.name);
+                let message = note.clone().prefixed(&info.name);
                 if !report.messages.contains(&message) {
                     report.messages.push(message);
                 }
-                zm_noted |= info.zm_dropped && reader_noted_zm(note);
             }
         }
         ds.name = self.dataset.name.clone();
@@ -876,23 +1124,35 @@ impl Layer {
                 copy.info().map_or(rustgis_data::GeometryType::None, |info| info.geometry_type)
             };
         }
-        // (A project that lists no fields keeps the source's, as `sync_source` gives it.)
-        if !self.dataset.fields.is_empty() {
-            ds.fields = self.dataset.fields.clone();
-            if let Some(info) = copy.info() {
-                self.date_fields_from_source(&mut ds.fields, &info.fields, info.format)?;
-            }
+        if let Some(fields) = fields {
+            report.messages.extend(self.added_source_fields_note(&fields).map(|n| n.prefixed(&self.name)));
+            ds.fields = fields;
         }
         ds.source = self.dataset.source.clone();
-        Ok((ds, report, zm_noted))
+        Ok((ds, report))
     }
 
     /// A streamed layer's source, to export whole a chunk at a time, with a dataset of no
     /// features naming them as [`Layer::load_all`] would. `None` for a layer not
     /// read in place, or whose source can't be read so (one by its web address).
     pub fn chunk_export(&self) -> Result<Option<(std::sync::Arc<dyn rustgis_data::source::FeatureSource>, Dataset)>, String> {
+        self.chunk_copy(source::SourceLayer::visit_source)
+    }
+
+    /// A streamed layer's complete reader for a geographic extent, and a dataset describing
+    /// its rows. A reader that can visit an extent may still only sample its interactive views.
+    pub fn chunk_in_extent(&self) -> Result<Option<(std::sync::Arc<dyn rustgis_data::source::FeatureSource>, Dataset)>, String> {
+        self.chunk_copy(source::SourceLayer::visit_extent_source)
+    }
+
+    /// Opens the source and prepares an empty dataset with the layer's fields. The caller
+    /// selects the traversal contract it needs and decides which rows to retain.
+    fn chunk_copy(
+        &self,
+        visit: impl FnOnce(&source::SourceLayer) -> Option<std::sync::Arc<dyn rustgis_data::source::FeatureSource>>,
+    ) -> Result<Option<(std::sync::Arc<dyn rustgis_data::source::FeatureSource>, Dataset)>, String> {
         let Some(copy) = self.open_source()? else { return Ok(None) };
-        let Some(src) = copy.visit_source() else { return Ok(None) };
+        let Some(src) = visit(&copy) else { return Ok(None) };
         let info = src.info();
         // (A reload that read no rows leaves the reader without a type: the layer's declared one
         // stands, as in `load_all_counted`.)
@@ -904,12 +1164,11 @@ impl Layer {
             };
         let mut ds = Dataset::new(self.dataset.name.clone(), geometry_type, info.fields.clone());
         ds.crs = info.coordinate_system();
+        // Rows copied into it come in the source's own system.
+        ds.held_in = src.coord_crs();
         // What reading the source drops, the export lacks (see `Dataset::zm_dropped`).
         ds.zm_dropped = info.zm_dropped || self.dataset.zm_dropped;
-        if !self.dataset.fields.is_empty() {
-            ds.fields = self.dataset.fields.clone();
-            self.date_fields_from_source(&mut ds.fields, &info.fields, info.format)?;
-        }
+        ds.fields = self.fields_from_source(&info.fields, info.format)?;
         // (A source declaring no geometry type takes its first geometry's when exported, as a
         // whole read does.)
         ds.source = self.dataset.source.clone();
@@ -1079,34 +1338,183 @@ impl Layer {
     /// parts and vertices needn't match the source's (a cut feature has more parts, and a point
     /// the projection can't use breaks a line): hit-testing and snapping use the shape, never a
     /// vertex index, which only the source geometry has.
-    pub fn projected_in(&mut self, flat: &projection::Flat, key: &str) -> &[Option<Geometry>] {
+    pub fn projected_in(&mut self, flat: &projection::Flat, key: &str) -> Shapes<'_> {
         if !self.is_cached(key) {
-            self.display = None;
-            if !matches!(flat, projection::Flat::Mercator) {
+            // Display copies made for another map are of no use on this one.
+            if self.display_rows(flat).is_none() {
                 self.display_levels.clear();
             }
-            // From the layer's own coordinate system. Longitude/latitude, every layer's today,
-            // can't fail; a system that can't be converted draws nothing (a layer read in one is
-            // converted as it is read, which says why it can't be).
-            let crs = self.dataset.coord_crs();
-            let to_lonlat = crs.to(Crs::LonLat).ok();
-            let projected: Vec<Option<Geometry>> =
-                self.dataset.features.iter().map(|ft| flat.project_from(to_lonlat.as_ref()?, ft.geometry.as_ref()?)).collect();
-            self.projected_extents =
-                std::sync::Arc::new(projected.iter().map(|g| g.as_ref().map_or(Extent::EMPTY, Geometry::extent)).collect());
-            self.projected_vertices = projected.iter().flatten().map(lod::thinnable).sum();
-            self.projected = std::sync::Arc::new(projected);
-            self.thinned = Default::default();
-            self.projected_rev = self.geometry_rev;
-            self.projected_for = key.to_string();
-            self.projected_crs = Some(crs);
-            self.trim_display_levels(self.lod_budget());
+            self.fill_projected(key, flat);
         }
-        &self.projected
+        self.drawn.flat = true;
+        self.projected_cache()
+    }
+
+    /// Its geometry in longitude/latitude, for the globe, which draws there: kept in a cache of
+    /// its own beside the projected one ([`Layer::projected_cache`]), so it is converted once, not
+    /// every frame, and a flat projection made meanwhile (hit-testing, snapping) doesn't evict it.
+    /// Empty while its coordinates are longitude/latitude, as every layer's are unless held in
+    /// another system: the geometry is then drawn as it is.
+    pub fn lonlat_in(&mut self) -> &[Option<Geometry>] {
+        let crs = self.dataset.coord_crs();
+        if crs == Crs::LonLat {
+            return &[];
+        }
+        if !self.lonlat.fits(self) {
+            let geoms = self.convert_counting_unplaced(|g| g);
+            let bytes = lod::cache_bytes(&geoms);
+            self.lonlat = LonLatCopy { geoms: std::sync::Arc::new(geoms), bytes, rev: self.geometry_rev, crs: Some(crs) };
+        }
+        self.drawn.lonlat = true;
+        &self.lonlat.geoms
+    }
+
+    /// Its copy in longitude/latitude as [`Layer::lonlat_in`] last made it: empty when none is.
+    pub fn lonlat_cache(&self) -> &[Option<Geometry>] {
+        if self.lonlat.fits(self) { &self.lonlat.geoms } else { &[] }
+    }
+
+    /// Every geometry of a layer held in another system, in longitude/latitude as the map and
+    /// the globe draw it, passed through `then` one at a time: a place that can't be given there
+    /// is left out (NaN, which drawing skips), and how many features have one is kept
+    /// ([`Layer::unplaced`]), counted in the same pass: no second conversion, only a look over
+    /// each converted geometry and its source for places that are numbers in one and not the
+    /// other. None of it when its system can't be converted. It doesn't look at Cancel: it
+    /// converts the whole layer, as drawing always has (about a quarter of a second a million
+    /// vertices), once per version of its geometry.
+    fn convert_counting_unplaced<T>(&mut self, then: impl Fn(Geometry) -> T) -> Vec<Option<T>> {
+        let crs = self.dataset.coord_crs();
+        let (geoms, count) = match crs.to(Crs::LonLat) {
+            Ok(to) => {
+                let mut lost = 0usize;
+                let geoms = self
+                    .dataset
+                    .features
+                    .rows()
+                    .map(|r| {
+                        let g = r.geometry()?;
+                        let lonlat = to.geometry(g);
+                        // A place that is a number but isn't once converted couldn't be.
+                        let missing = |g: &Geometry| {
+                            let mut n = 0usize;
+                            g.for_each_coord(|c| n += usize::from(!c.is_finite()));
+                            n
+                        };
+                        lost += usize::from(missing(&lonlat) > missing(g));
+                        Some(then(lonlat))
+                    })
+                    .collect();
+                (geoms, Ok(lost))
+            }
+            Err(e) => ((0..self.dataset.features.len()).map(|_| None).collect(), Err(e)),
+        };
+        self.unplaced = Unplaced { rev: self.geometry_rev, crs: Some(crs), count };
+        geoms
+    }
+
+    /// How many of its features have a place that can't be given in longitude/latitude, which the
+    /// map and the globe draw without it, as found the last time it was drawn from its current
+    /// geometry ([`Layer::projected_in`], [`Layer::lonlat_in`]): `None` until then, and for a
+    /// layer in longitude/latitude, which has none. An error when its system can't be converted,
+    /// when none of it is drawn.
+    pub fn unplaced(&self) -> Option<&Result<usize, String>> {
+        self.unplaced_of(DrawnBy { flat: true, lonlat: true })
+    }
+
+    /// [`Layer::unplaced`] of the drawings `of` names: the larger of their counts made from its
+    /// geometry as it is, so what one drawing left out is said, though another drew it.
+    fn unplaced_of(&self, of: DrawnBy) -> Option<&Result<usize, String>> {
+        let fit = |u: &Unplaced, used: bool| used && u.fits(self);
+        match (
+            fit(&self.unplaced, of.lonlat).then_some(&self.unplaced.count),
+            fit(&self.flat_unplaced, of.flat).then_some(&self.flat_unplaced.count),
+        ) {
+            (Some(a @ Err(_)), _) | (_, Some(a @ Err(_))) => Some(a),
+            (Some(a @ Ok(x)), Some(b @ Ok(y))) => Some(if x >= y { a } else { b }),
+            (a, b) => a.or(b),
+        }
+    }
+
+    /// Counts its places that can't be given in longitude/latitude ([`Layer::unplaced`]) without
+    /// keeping a converted copy, unless counted for its geometry as it is, and marks it used by
+    /// this drawing ([`Layer::unplaced_drawn`]): for a held layer a frame reads beside drawing it
+    /// (terrain water, block walls, the lines labels square to), so an export that read it says
+    /// what it left out. Nothing is counted for a layer in longitude/latitude. The count converts
+    /// the whole layer on the drawing thread without looking at Cancel, once per version of its
+    /// geometry, as drawing does ([`Layer::projected_in`]).
+    pub fn count_unplaced(&mut self) {
+        if self.dataset.coord_crs() != Crs::LonLat && !self.unplaced.fits(self) {
+            self.convert_counting_unplaced(|_| ());
+        }
+        self.drawn.lonlat = true;
+    }
+
+    /// [`Layer::unplaced`] of a layer a drawing used since its map was detached for it
+    /// ([`Map::detach_reads`]): what an export drawn on a copy can say of itself. `None` for a
+    /// layer it didn't draw (hidden, out of its scale range, on a map the layout doesn't show).
+    /// Only the drawings it made count: one in the layer's own system, which leaves none out,
+    /// doesn't say what a globe drawn on the live map left out.
+    pub fn unplaced_drawn(&self) -> Option<&Result<usize, String>> {
+        self.unplaced_of(self.drawn)
+    }
+
+    /// Fills the projected geometry cache for `key` with each geometry on `flat`: a layer's own
+    /// in longitude/latitude projected ([`projection::Flat::project`]); a held layer's as the map
+    /// draws its system ([`projection::Flat::held`]: as it is on a map in that system, by the
+    /// direct operation on one in another, else through longitude/latitude), counting the
+    /// features with a place that can't be given in longitude/latitude ([`Layer::unplaced`]). A
+    /// system that can't be converted draws nothing.
+    fn fill_projected(&mut self, key: &str, flat: &projection::Flat) {
+        self.display = None;
+        let crs = self.dataset.coord_crs();
+        self.projected_own = false;
+        let projected: Vec<Option<Geometry>> = if crs == Crs::LonLat {
+            self.dataset.features.rows().map(|r| r.geometry().map(|g| flat.project(g))).collect()
+        } else {
+            match flat.held(crs) {
+                // Every place is drawn as it is, those longitude/latitude can't give too: the
+                // conversion leaves none out (a place a reader kept missing is said by the reader).
+                // Its own rows, read in place: no copy (#2032 C2f).
+                Ok(held) if held.is_identity() => {
+                    self.flat_unplaced = Unplaced { rev: self.geometry_rev, crs: Some(crs), count: Ok(0) };
+                    self.projected_own = true;
+                    Vec::new()
+                }
+                Ok(held) => {
+                    let mut lost = 0usize;
+                    let geoms = self
+                        .dataset
+                        .features
+                        .rows()
+                        .map(|r| {
+                            let (g, lost_here) = held.geometry(r.geometry()?);
+                            lost += usize::from(lost_here);
+                            Some(g)
+                        })
+                        .collect();
+                    self.flat_unplaced = Unplaced { rev: self.geometry_rev, crs: Some(crs), count: Ok(lost) };
+                    geoms
+                }
+                Err(e) => {
+                    self.flat_unplaced = Unplaced { rev: self.geometry_rev, crs: Some(crs), count: Err(e) };
+                    (0..self.dataset.features.len()).map(|_| None).collect()
+                }
+            }
+        };
+        self.projected = std::sync::Arc::new(projected);
+        let shapes = self.projected_cache();
+        let extents = std::sync::Arc::new(shapes.iter().map(|g| g.map_or(Extent::EMPTY, Geometry::extent)).collect());
+        let vertices = shapes.iter().flatten().map(lod::thinnable).sum();
+        (self.projected_extents, self.projected_vertices) = (extents, vertices);
+        self.thinned = Default::default();
+        self.projected_rev = self.geometry_rev;
+        self.projected_for = key.to_string();
+        self.projected_crs = Some(crs);
+        self.trim_display_levels(self.lod_budget());
     }
 
     /// Web Mercator copies of every geometry (see [`Layer::projected_in`]).
-    pub fn projected(&mut self) -> &[Option<Geometry>] {
+    pub fn projected(&mut self) -> Shapes<'_> {
         self.projected_in(&projection::Flat::Mercator, "mercator")
     }
 
@@ -1117,9 +1525,11 @@ impl Layer {
     /// Every failure clears the active display; recent reusable levels may remain cached.
     pub fn prepare_display(&mut self, flat: &projection::Flat, tol: f64, whole_layer_eligible: bool) -> bool {
         self.display = None;
-        // The display copies are made from longitude/latitude rows ([`lod::display`]).
-        let lonlat = self.dataset.coord_crs() == Crs::LonLat;
-        let Some(level) = lod::level(tol).filter(|_| lonlat && matches!(flat, projection::Flat::Mercator)) else { return false };
+        // The display copies are made from longitude/latitude rows on Web Mercator, and from rows
+        // held in the map's own system on that map, as they are ([`lod::display`]): no other is
+        // made, as converting a whole layer each level would cost what the copy saves.
+        let Some(rows) = self.display_rows(flat) else { return false };
+        let Some(level) = lod::level(tol) else { return false };
         self.trim_thinned_levels(self.lod_budget());
         let used: usize = self.thinned.iter().filter_map(|(_, c)| c.as_ref()).map(|c| lod::cache_bytes(c)).sum();
         let budget = self.lod_budget().saturating_sub(used);
@@ -1131,15 +1541,18 @@ impl Layer {
             return true;
         }
         let attempt = lod::Rejected { revision: self.geometry_rev, level, rows: self.dataset.features.len(), budget, whole_layer_eligible };
-        if let Some(i) = self.display_rejected.iter().position(|a| *a == attempt) {
+        if let Some(i) = self.display_rejected.iter().position(|(a, _)| *a == attempt) {
             let hit = self.display_rejected.remove(i);
             self.display_rejected.insert(0, hit);
             return false;
         }
-        let Some(display) = lod::display(&self.dataset.features, self.geometry_rev, level, budget, whole_layer_eligible) else {
-            self.display_rejected.insert(0, attempt);
-            self.display_rejected.truncate(lod::LEVELS_KEPT);
-            return false;
+        let display = match lod::display(&self.dataset.features, rows, self.geometry_rev, level, budget, whole_layer_eligible) {
+            Ok(display) => display,
+            Err(why) => {
+                self.display_rejected.insert(0, (attempt, why));
+                self.display_rejected.truncate(lod::LEVELS_KEPT);
+                return false;
+            }
         };
         let display = std::sync::Arc::new(display);
         self.display_levels.insert(0, display.clone());
@@ -1147,6 +1560,19 @@ impl Layer {
         self.trim_display_levels(budget);
         self.display = Some(display);
         true
+    }
+
+    /// Where its rows are on a map in `flat`, when display copies are made from them there
+    /// ([`Layer::prepare_display`]): longitude/latitude rows on Web Mercator, rows held in the map's
+    /// own system on that map; `None` on any other.
+    fn display_rows(&self, flat: &projection::Flat) -> Option<lod::Rows> {
+        let crs = self.dataset.coord_crs();
+        match flat {
+            projection::Flat::Mercator if crs == Crs::LonLat => Some(lod::Rows::LonLat),
+            projection::Flat::Mercator if crs == Crs::WebMercator => Some(lod::Rows::MapUnits),
+            _ if flat.direct_system() == Some(crs) => Some(lod::Rows::MapUnits),
+            _ => None,
+        }
     }
 
     /// Shared optional LOD storage remaining after original rows and exact projection caches.
@@ -1201,14 +1627,15 @@ impl Layer {
     /// The projected geometry (see [`Layer::projected_in`]) as drawn at a tolerance in projection
     /// units: a thinned copy at the level just under it (see [`lod`]), made on first use, or the
     /// geometry itself for a small layer. Read it back with [`Layer::thinned_cache`].
-    pub fn thinned_in(&mut self, flat: &projection::Flat, key: &str, tol: f64) -> &[Option<Geometry>] {
+    pub fn thinned_in(&mut self, flat: &projection::Flat, key: &str, tol: f64) -> Shapes<'_> {
         self.display = None;
         self.projected_in(flat, key);
         self.trim_display_levels(self.lod_budget());
         let display_bytes: usize = self.display_levels.iter().map(|d| d.bytes).sum();
         let budget = self.lod_budget().saturating_sub(display_bytes);
         self.trim_thinned_levels(budget);
-        let Some(level) = lod::level(tol).filter(|_| self.projected_vertices > lod::THIN_ABOVE) else { return &self.projected };
+        let Some(level) = lod::level(tol).filter(|_| self.projected_vertices > lod::THIN_ABOVE) else { return self.projected_cache() };
+        let shapes = shapes_of(self.projected_own, &self.dataset.features, &self.projected);
         let levels = std::sync::Arc::make_mut(&mut self.thinned);
         match levels.iter().position(|(l, _)| *l == level) {
             Some(i) => {
@@ -1217,15 +1644,29 @@ impl Layer {
             }
             None => {
                 let t = lod::tolerance(level);
+                let lonlat_rows = matches!(flat, projection::Flat::Mercator) && self.dataset.coord_crs() == Crs::LonLat;
+                // A display attempt that built this level from the same rows found it drops too
+                // few vertices ([`lod::Refused::SavesTooLittle`]): the copy below is built the same
+                // way, its saving counted against the same vertices (Web Mercator moves none), so
+                // it would be dropped too.
+                let saves_too_little = lonlat_rows
+                    && self.display_rejected.iter().any(|(a, why)| {
+                        *why == lod::Refused::SavesTooLittle(lod::Rows::LonLat)
+                            && a.revision == self.geometry_rev
+                            && a.level == level
+                            && a.rows == self.dataset.features.len()
+                    });
                 // Projected and thinned at once from longitude/latitude rows; from any other
                 // system, the projected geometry is thinned.
-                let copy = if matches!(flat, projection::Flat::Mercator) && self.dataset.coord_crs() == Crs::LonLat {
-                    lod::project_budgeted(&self.dataset.features, level, budget)
+                let copy = if saves_too_little {
+                    None
+                } else if lonlat_rows {
+                    lod::project_budgeted(&self.dataset.features, lod::Rows::LonLat, level, budget)
                 } else {
-                    lod::thin_budgeted(&self.projected, t, budget)
+                    lod::thin_budgeted(shapes, t, budget)
                 };
                 // The saving counts against every vertex the copy holds, points included.
-                let all: usize = self.projected.iter().flatten().map(lod::vertices).sum();
+                let all: usize = shapes.iter().flatten().map(lod::vertices).sum();
                 let copy = copy.filter(|c| {
                     let kept: usize = c.iter().flatten().map(lod::vertices).sum();
                     (kept as f64) <= all as f64 * (1.0 - lod::MIN_SAVING)
@@ -1240,11 +1681,12 @@ impl Layer {
 
     /// The geometry from the last [`Layer::thinned_in`] call at this tolerance, without making
     /// it: the full projected geometry when there is no thinned copy for it.
-    pub fn thinned_cache(&self, tol: f64) -> &[Option<Geometry>] {
+    pub fn thinned_cache(&self, tol: f64) -> Shapes<'_> {
         let level = lod::level(tol).filter(|_| self.projected_vertices > lod::THIN_ABOVE);
+        let shapes = self.projected_cache();
         match level.and_then(|level| self.thinned.iter().find(|(l, _)| *l == level)) {
-            Some((_, Some(g))) if g.len() == self.projected.len() => g,
-            _ => &self.projected,
+            Some((_, Some(g))) if g.len() == shapes.len() => Shapes::Copies(g),
+            _ => shapes,
         }
     }
 
@@ -1253,10 +1695,13 @@ impl Layer {
         &self.projected_extents
     }
 
-    /// The Web Mercator copies from the last [`Layer::projected`] call, without refreshing them:
-    /// call `projected` first (it needs `&mut self`) whenever the geometry may have changed.
-    pub fn projected_cache(&self) -> &[Option<Geometry>] {
-        &self.projected
+    /// The geometry as the last [`Layer::projected_in`] call drew it, without refreshing it: call
+    /// that first (it needs `&mut self`) whenever the geometry or the map may have changed. On a
+    /// map in the layer's own system it is the layer's rows, read in place, row for row with
+    /// [`Layer::projected_extents`]; an edit marked ([`Layer::touch_geometry`]) leaves none until
+    /// it is drawn again, so the rows aren't paired with extents made before it.
+    pub fn projected_cache(&self) -> Shapes<'_> {
+        shapes_of(self.projected_own, &self.dataset.features, &self.projected)
     }
 
     /// Drops the projected geometry cache (the feature cache).
@@ -1265,12 +1710,14 @@ impl Layer {
         self.display_levels.clear();
         self.display_rejected.clear();
         self.projected = Default::default();
+        self.projected_own = false;
         self.projected_extents = Default::default();
         self.projected_vertices = 0;
         self.thinned = Default::default();
         self.projected_rev = u64::MAX;
         self.projected_for.clear();
         self.projected_crs = None;
+        self.lonlat = LonLatCopy::default();
     }
 
     /// Takes the projected geometry cache `other` (a copy of this layer, such as one drawn off
@@ -1278,6 +1725,22 @@ impl Layer {
     /// a pointer. Display-only results preserve this layer's exact cache; optional copies are
     /// trimmed to its remaining budget. False when the rows or source settings don't match.
     pub fn adopt_cache(&mut self, other: &Layer) -> bool {
+        // The globe's copy goes with the rows and geometry alone: a frame drawn only on the globe
+        // has no flat projection to share.
+        if other.dataset.features.shares(&self.dataset.features) && other.geometry_rev == self.geometry_rev {
+            if other.lonlat.fits(other) {
+                self.lonlat = other.lonlat.clone();
+            }
+            // What a frame drawn on the copy found it can't draw, and that it drew it.
+            if other.unplaced.fits(other) {
+                self.unplaced = other.unplaced.clone();
+            }
+            if other.flat_unplaced.fits(other) {
+                self.flat_unplaced = other.flat_unplaced.clone();
+            }
+            self.drawn.flat |= other.drawn.flat;
+            self.drawn.lonlat |= other.drawn.lonlat;
+        }
         let fits = other.dataset.features.shares(&self.dataset.features)
             && other.geometry_rev == self.geometry_rev
             && (other.is_cached(&other.projected_for) || other.display_cache().is_some())
@@ -1293,6 +1756,7 @@ impl Layer {
             self.display_levels = other.display_levels.clone();
             if other.is_cached(&other.projected_for) {
                 self.projected = other.projected.clone();
+                self.projected_own = other.projected_own;
                 self.projected_extents = other.projected_extents.clone();
                 self.projected_vertices = other.projected_vertices;
                 self.thinned = other.thinned.clone();
@@ -1309,18 +1773,57 @@ impl Layer {
         fits
     }
 
+    /// Lets go of a projected copy made for another map than `key`'s, and its thinned levels: a
+    /// frame drawn there from display copies alone ([`Layer::prepare_display`]) has no use for it,
+    /// and it would stay, a copy of the layer's geometry, until that map came back.
+    pub fn release_projected_other_than(&mut self, key: &str) {
+        if (!self.projected.is_empty() || self.projected_own) && self.projected_for != key {
+            self.projected = Default::default();
+            self.projected_own = false;
+            self.projected_extents = Default::default();
+            self.projected_vertices = 0;
+            self.thinned = Default::default();
+            self.projected_rev = u64::MAX;
+            self.projected_for.clear();
+            self.projected_crs = None;
+        }
+    }
+
+    /// Takes the rows of `kept`, a chunk of a streamed layer drawn before (a copy of this layer
+    /// with other rows), and the geometry drawing made of them: projected, and thinned for
+    /// display. Sharing them costs a pointer; this layer keeps its own look. What drawing makes
+    /// that `kept` lacks is made from the rows as usual.
+    pub fn draw_rows_of(&mut self, kept: &Layer) {
+        self.clear_cache();
+        self.dataset.features = kept.dataset.features.clone();
+        self.dataset.held_in = kept.dataset.held_in;
+        self.geometry_rev = kept.geometry_rev;
+        self.adopt_cache(kept);
+    }
+
     /// Whether the projected geometry cache is filled for a projection, from the layer's current
     /// rows and its coordinate system ([`Dataset::coord_crs`]).
     pub fn is_cached(&self, key: &str) -> bool {
         self.projected_for == key
             && self.projected_rev == self.geometry_rev
-            && self.projected.len() == self.dataset.features.len()
+            // Its own rows read in place: their extents still made for as many rows.
+            && (if self.projected_own { self.projected_extents.len() } else { self.projected.len() }) == self.dataset.features.len()
             && self.projected_crs == Some(self.dataset.coord_crs())
+    }
+
+    /// Its geometry's revision, bumped by [`Layer::touch_geometry`]: what a check made once per
+    /// version of the geometry is keyed by.
+    pub fn geometry_rev(&self) -> u64 {
+        self.geometry_rev
     }
 
     /// Marks geometry as changed.
     pub fn touch_geometry(&mut self) {
         self.geometry_rev = self.geometry_rev.wrapping_add(1);
+        // Its own rows, read in place as the projected geometry, are no longer what its extents
+        // and thinned copies were made from: until drawn again, there is none, as for a copy
+        // made from geometry since changed ([`Layer::projected_cache`]).
+        self.projected_own = false;
     }
 
     /// Puts the selection in range, in order and with each row once: the state selecting leaves
@@ -1386,6 +1889,34 @@ impl Layer {
         rows.contains(&true).then(|| self.with_size_legend(self.renderer.legend_with(&self.dataset, &rows, env.at_scale(Some(scale)))))
     }
 
+    /// [`Layer::shown_legend_with`] for a legend that counts features (#3237): its rows at 1:`scale`
+    /// with their numbers (with `all`, every class), and the number of rows the layer draws, which
+    /// a layer of one symbol shows beside its name. With `no_data`, Graduated Colors' missing-value
+    /// row after the classes, counted.
+    pub fn counted_legend(
+        &self,
+        scale: f64,
+        env: &rustgis_data::query::Env,
+        all: bool,
+        no_data: bool,
+    ) -> (Vec<symbology::LegendEntry>, u64) {
+        let rows = self.drawn_rows_with(scale, env);
+        let total = rows.iter().filter(|r| **r).count() as u64;
+        let mut entries = self.with_size_legend(self.renderer.legend_counted(&self.dataset, &rows, env.at_scale(Some(scale)), all));
+        let missing = (!all).then_some(rows.as_slice());
+        if no_data && let Some(mut entry) = self.renderer.no_data_legend(&self.dataset, missing) {
+            if let Renderer::Graduated { field, .. } = &self.renderer {
+                let fi = self.dataset.field_index(field);
+                let n = (0..rows.len())
+                    .filter(|r| rows.get(*r) == Some(&true) && fi.and_then(|fi| self.dataset.value(*r, fi).as_f64()).is_none())
+                    .count();
+                entry.count = Some(n as u64);
+            }
+            entries.push(entry);
+        }
+        (entries, total)
+    }
+
     /// A legend's colour classes with the sizes of [`Layer::size_by`] after them, where it applies:
     /// the smallest, middle and largest value, drawn as the first class is. No size rows for a field
     /// the layer doesn't have, which the map can't size by either, under a Size expression, or while
@@ -1425,13 +1956,22 @@ impl Layer {
         query.is_filtered().then(|| (0..dataset.features.len()).map(|row| query.matches(dataset, row, env)).collect())
     }
 
+    /// The rows whose shape's box, in the layer's own coordinates ([`Dataset::coord_crs`]), may
+    /// meet `within`: every row whose box does, perhaps some whose box doesn't (rows without a
+    /// shape only in a layer of more than 4 billion rows, which gives every row); each once, in
+    /// order. Looked up in a grid kept until the rows change (#2032 C2f-6), so a search near an
+    /// edit doesn't read every feature.
+    pub fn rows_touching(&self, within: &Extent) -> Vec<usize> {
+        self.row_boxes.touching(&self.dataset.features, within)
+    }
+
     /// Extent in longitude/latitude.
     pub fn extent(&self) -> Extent {
         match (&self.raster, &self.source) {
             (Some(r), _) => r.data.as_ref().map(|d| d.extent()).unwrap_or(Extent::EMPTY),
             // A streamed layer's whole extent, not just the part read.
             (None, Some(s)) => s.info().map(|i| i.extent).filter(|e| !e.is_empty()).unwrap_or_else(|| self.dataset.lonlat_extent()),
-            (None, None) => self.dataset.lonlat_extent(),
+            (None, None) => self.extent_cache.get(&self.dataset, self.geometry_rev),
         }
     }
 
@@ -1455,17 +1995,61 @@ impl Layer {
     /// without geometry left out): the box around them in the dataset's own coordinates, converted
     /// ([`Dataset::extent_to_lonlat`]).
     pub fn rows_extent(&self, rows: impl IntoIterator<Item = usize>) -> Extent {
-        let own = rows
-            .into_iter()
-            .filter_map(|r| self.dataset.features.get(r))
-            .filter_map(|f| f.geometry.as_ref())
-            .fold(Extent::EMPTY, |e, g| e.union(&g.extent()));
-        self.dataset.extent_to_lonlat(&own)
+        self.dataset.lonlat_extent_of(rows.into_iter().filter_map(|r| self.dataset.features.get(r)).filter_map(|f| f.geometry.as_ref()))
+    }
+
+    /// Whether a map in `flat` holds its features' coordinates as its own map coordinates: a
+    /// layer of features held in the system the map is drawn in ([`projection::Flat::direct_system`]),
+    /// its rows all at hand (not read in place, nor a raster).
+    pub fn in_map_units(&self, flat: &projection::Flat) -> bool {
+        self.raster.is_none() && self.source.is_none() && flat.direct_system().is_some_and(|map| map == self.dataset.coord_crs())
+    }
+
+    /// Its [`ExtentOf`] extent in the map coordinates of `flat`: on a map in the layer's own
+    /// system ([`Layer::in_map_units`]), the box around those features exactly as they are held,
+    /// with nothing converted; else its longitude/latitude extent drawn on the map
+    /// ([`projection::Flat::extent`]).
+    pub fn extent_on(&self, flat: &projection::Flat, of: ExtentOf) -> Extent {
+        if self.in_map_units(flat) {
+            let boxed = |rows: &mut dyn Iterator<Item = usize>| {
+                rows.filter_map(|r| self.dataset.features.geometry(r)).fold(Extent::EMPTY, |e, g| e.union(&g.extent()))
+            };
+            return match of {
+                ExtentOf::All => self.dataset.extent(),
+                ExtentOf::Shown => match self.query_rows(&self.dataset) {
+                    Some(shown) => boxed(&mut shown.iter().enumerate().filter_map(|(r, v)| v.then_some(r))),
+                    None => self.dataset.extent(),
+                },
+                ExtentOf::Selected => boxed(&mut self.selection.iter().copied()),
+            };
+        }
+        let lonlat = self.extent_of(of);
+        if lonlat.is_empty() { Extent::EMPTY } else { flat.extent(&lonlat) }
+    }
+
+    /// Its [`ExtentOf`] extent in longitude/latitude.
+    pub fn extent_of(&self, of: ExtentOf) -> Extent {
+        match of {
+            ExtentOf::All => self.extent(),
+            ExtentOf::Shown => self.shown_extent(),
+            ExtentOf::Selected => self.selection_extent(),
+        }
     }
 
     pub fn opacity(&self) -> f32 {
         (1.0 - self.transparency / 100.0).clamp(0.0, 1.0)
     }
+}
+
+/// Which of a layer's features an extent is around ([`Layer::extent_of`], [`Layer::extent_on`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExtentOf {
+    /// All of them ([`Layer::extent`]).
+    All,
+    /// Those its definition query lets through ([`Layer::shown_extent`]).
+    Shown,
+    /// Its selected ones ([`Layer::selection_extent`]).
+    Selected,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1597,6 +2181,9 @@ pub enum Drawn {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Map {
     pub name: String,
+    /// The home project's offline area this map edits, independent of the tab title.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offline_area_id: Option<String>,
     pub layers: Vec<Layer>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub service_groups: Vec<ServiceGroup>,
@@ -1604,6 +2191,11 @@ pub struct Map {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub groups: Vec<LayerGroup>,
     pub basemap: Basemap,
+    /// The blank basemap's paper (#2532): its colour where a blank map would draw white, so a
+    /// map frame can sit on a coloured page. Drawn opaque ([`Map::blank_paper`]); only kept with
+    /// [`Basemap::Blank`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paper: Option<Rgba>,
     /// Web tile basemaps and overlays (index 0 on top), each drawn over the map layer it names
     /// (`TileLayer::over`), or under all of them; see [`Map::stack`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1613,13 +2205,20 @@ pub struct Map {
     pub bookmarks: Vec<Bookmark>,
     #[serde(default = "yes")]
     pub graticule: bool,
-    /// What the graticule draws: latitudes and longitudes, a measured grid or the UTM zones.
+    /// What the graticule draws: latitudes and longitudes, a measured grid, the UTM zones or MGRS.
     #[serde(default, skip_serializing_if = "graticule::GraticuleType::is_degrees")]
     pub graticule_type: graticule::GraticuleType,
     /// A measured graticule's coordinate system (`EPSG:2056`, WKT or a PROJ string): none is the
     /// map's own when it is projected, else the UTM zone (WGS 84) at the view's centre.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub graticule_crs: Option<String>,
+    /// The graticule's lines drawn over the map's layers and web tile layers (just under the
+    /// labels), rather than with the basemap under them, where filled layers hide them.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub graticule_on_top: bool,
+    /// The graticule's color (with its opacity): none is the basemap palette's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub graticule_color: Option<Rgba>,
     /// Flat map or 3D globe.
     #[serde(default)]
     pub projection: Projection,
@@ -1732,6 +2331,43 @@ pub struct LabelDisplay {
 }
 
 impl Map {
+    /// Whether saving this map serializes a [`rustgis_data::raster::Crs`] requiring `crs-wkt`.
+    /// Exhaustively destructured so any new `Crs`-bearing field forces an explicit decision.
+    pub fn needs_wkt(&self) -> bool {
+        let Self {
+            name: _,
+            offline_area_id: _,
+            layers,
+            service_groups: _,
+            groups: _,
+            basemap: _,
+            paper: _,
+            tiles: _,
+            camera: _,
+            bookmarks: _,
+            graticule: _,
+            graticule_type: _,
+            graticule_crs: _,
+            graticule_on_top: _,
+            graticule_color: _,
+            projection: _,
+            popup_mode: _,
+            label_display: _,
+            label_lock: _,
+            label_lock_line_anchors: _,
+            editing: _,
+            swipe: _,
+            view: _,
+            thumbnail: _,
+            animation: _,
+            time: _,
+            body: _,
+            next_layer_id: _,
+            instance_id: _,
+        } = self;
+        layers.iter().any(Layer::needs_wkt)
+    }
+
     /// All local linked files and record-only provenance in serialization order.
     pub fn file_paths_mut(&mut self) -> Vec<(&mut String, bool)> {
         let mut paths = Vec::new();
@@ -1749,16 +2385,20 @@ impl Map {
     pub fn new(name: impl Into<String>) -> Self {
         Map {
             name: name.into(),
+            offline_area_id: None,
             layers: Vec::new(),
             service_groups: Vec::new(),
             groups: Vec::new(),
             basemap: Basemap::Paper,
+            paper: None,
             tiles: Vec::new(),
             camera: Camera::world(),
             bookmarks: Vec::new(),
             graticule: true,
             graticule_type: graticule::GraticuleType::Degrees,
             graticule_crs: None,
+            graticule_on_top: false,
+            graticule_color: None,
             projection: Projection::WebMercator,
             popup_mode: PopupMode::Topmost,
             label_display: LabelDisplay::default(),
@@ -1789,6 +2429,10 @@ impl Map {
     pub fn detach_reads(&mut self) {
         for source in self.layers.iter_mut().filter_map(|l| l.source.as_mut()) {
             source.detach_read();
+        }
+        // What the copy draws is marked anew ([`Layer::unplaced_drawn`]).
+        for l in &mut self.layers {
+            l.drawn = DrawnBy::default();
         }
     }
 
@@ -2545,6 +3189,27 @@ impl Map {
         out
     }
 
+    /// The order the map's layers are drawn in, top first: the [`Map::stack`] with a higher depth
+    /// priority above whatever the order, as the renderer draws them and [`Map::hits_at`] ranks
+    /// them. A tile layer goes with the layer it's drawn over; those under all of them stay last.
+    pub fn draw_order(&self) -> Vec<Drawn> {
+        let slots = self.tile_slots();
+        let priority = |d: &Drawn| match *d {
+            Drawn::Layer(i) => self.layers.get(i).map_or(0, |l| l.priority),
+            Drawn::Tile(i) => slots.get(i).copied().flatten().and_then(|id| self.layer(id)).map_or(i32::MIN, |l| l.priority),
+        };
+        let mut out = self.stack();
+        // A stable sort: the stack's order among equal priorities.
+        out.sort_by_key(|d| std::cmp::Reverse(priority(d)));
+        out
+    }
+
+    /// The tile layers' indices in [`Map::draw_order`], top first: the order identify asks and
+    /// reads them in. It differs from their order in `tiles` once depth priorities are set.
+    pub fn tiles_in_draw_order(&self) -> Vec<usize> {
+        self.draw_order().into_iter().filter_map(|d| if let Drawn::Tile(i) = d { Some(i) } else { None }).collect()
+    }
+
     /// The tile layers drawn just over the map layer `over` (None: under all of them), top
     /// first, by index.
     pub fn tiles_over(&self, over: Option<u32>) -> Vec<usize> {
@@ -2784,6 +3449,21 @@ impl Map {
 
     /// Syncs drawing windows with the current page for source-side definition queries.
     pub fn sync_sources_with(&mut self, view: &Extent, scale: f64, block: bool, env: &rustgis_data::query::Env) -> bool {
+        self.sync_sources_in(view, None, scale, block, env)
+    }
+
+    /// [`Map::sync_sources_with`], given the view in map units too (`own`, for an upright flat
+    /// view): a layer whose source is in the map's own system ([`Map::own_system`]) reads its
+    /// window in map units, which the source tests its features' own boxes against
+    /// ([`rustgis_data::source::Request::own`]), converting none.
+    pub fn sync_sources_in(
+        &mut self,
+        view: &Extent,
+        own: Option<&Extent>,
+        scale: f64,
+        block: bool,
+        env: &rustgis_data::query::Env,
+    ) -> bool {
         let mut pending = false;
         let held = self.held_by_group(scale);
         // Hidden resident layers share the budget too; toggling visibility cannot multiply it.
@@ -2794,8 +3474,8 @@ impl Map {
                 pending |= raster.poll_reload();
             }
             if let Some(src) = &mut layer.source {
-                // Its features are held in longitude/latitude: a datum grid that arrived since
-                // they were read places them otherwise.
+                // A datum grid that arrived since its features were read places them otherwise in
+                // longitude/latitude, where a read finds them and the map draws them from.
                 let grids = rustgis_data::raster::crs::grid_generation();
                 let new_grids = src.grids.is_some_and(|g| g != grids);
                 src.grids = Some(grids);
@@ -2824,10 +3504,40 @@ impl Map {
                 }
             }
         }
+        let flat = self.flat();
+        // The view in map units with the map's system, for each layer to take once its source is
+        // open and says its own system ([`Layer::sync_source_with`]).
+        let own = own.and_then(|o| Self::own_system_of(&flat, &self.projection).map(|system| MapView { flat: &flat, system, view: *o }));
         for l in self.layers.iter_mut().filter(|l| l.is_streamed() && l.visible && l.in_scale_range(scale) && !held.contains(&l.id)) {
-            pending |= l.sync_source_with(view, block, env);
+            pending |= l.sync_source_with(view, own.as_ref(), block, env);
+        }
+        // A view kept for its frames fits in what its share leaves beside the rows it holds now,
+        // hidden or not: a share shrunk by another streamed layer, or a larger view installed,
+        // lets it go.
+        for l in &self.layers {
+            if let Some(src) = &l.source {
+                src.trim_kept_view(bytes.saturating_sub(l.view_cache_bytes()));
+            }
         }
         pending
+    }
+
+    /// The system the map's coordinates are in, when geometry there is drawn as it is
+    /// ([`projection::Flat::held`]): Web Mercator's on its map, and the one a map in a projected
+    /// system names ([`projection::Flat::direct_system`]). `None` for the globe and every other
+    /// map.
+    pub fn own_system(&self) -> Option<rustgis_data::raster::Crs> {
+        Self::own_system_of(&self.flat(), &self.projection)
+    }
+
+    fn own_system_of(flat: &projection::Flat, projection: &Projection) -> Option<rustgis_data::raster::Crs> {
+        if projection.is_globe() {
+            return None;
+        }
+        match flat {
+            projection::Flat::Mercator => Some(rustgis_data::raster::Crs::WebMercator),
+            _ => flat.direct_system(),
+        }
     }
 
     /// Adds a raster layer; returns its id.
@@ -2880,6 +3590,20 @@ impl Map {
         projection::Flat::of(&self.projection)
     }
 
+    /// Tells each of its layers the system it draws them straight into
+    /// ([`projection::Flat::direct_system`], `None` for most maps), so a layer held in another
+    /// gives its places for edits and drawing as this map shows them
+    /// ([`rustgis_data::Dataset::shown_in`]): a vertex handle or a new vertex lands on the line the
+    /// map draws, not half a metre off it where the two systems' datums differ.
+    pub fn note_shown_system(&mut self) {
+        let system = self.flat().direct_system();
+        for l in &mut self.layers {
+            if l.dataset.shown_in != system {
+                l.dataset.shown_in = system;
+            }
+        }
+    }
+
     /// Longitude/latitude to the camera's coordinates; `None` outside the projection's area of
     /// use or where it folds.
     pub fn to_map(&self, c: Coord) -> Option<Coord> {
@@ -2913,15 +3637,30 @@ impl Map {
 
     /// The built-in basemap's (background, land, land outline, graticule) colours. The world
     /// outline is the Earth's, so on another body the background is plain: the land's grey, with
-    /// no land drawn on it (#223).
+    /// no land drawn on it (#223). A blank basemap's paper colour (#2532) is its background and its
+    /// land, on any body.
     pub fn palette(&self) -> (Rgba, Rgba, Rgba, Rgba) {
         let (water, land, outline, grat) = self.basemap.palette();
+        if let Some(paper) = self.blank_paper() {
+            return (paper, paper, outline, grat);
+        }
         if self.body().is_earth() {
             return (water, land, outline, grat);
         }
         let l = ((u16::from(land.r()) * 3 + u16::from(land.g()) * 6 + u16::from(land.b())) / 10) as u8;
         let grey = Rgba::rgb(l, l, l);
         (grey, grey, Rgba::new(0, 0, 0, 0), grat)
+    }
+
+    /// The graticule's color: the one set for it, else the basemap palette's.
+    pub fn graticule_rgba(&self) -> Rgba {
+        self.graticule_color.unwrap_or(self.palette().3)
+    }
+
+    /// The blank basemap's paper colour, when the map is on the blank basemap and has one: always
+    /// opaque, a file's translucent one included (the paper is the backdrop: nothing shows through).
+    pub fn blank_paper(&self) -> Option<Rgba> {
+        self.paper.filter(|_| self.basemap == Basemap::Blank).map(|c| Rgba::rgb(c.r(), c.g(), c.b()))
     }
 
     /// Whether the built-in world outline is drawn: where the palette's land and water differ, so
@@ -2976,6 +3715,17 @@ impl Map {
         true
     }
 
+    /// Points the flat map at an extent in its own map coordinates with a margin, as
+    /// [`Map::fit_lonlat`] does one in longitude/latitude. Whether it did: not for an empty extent
+    /// or view.
+    pub fn fit_map_extent(&mut self, m: &Extent, w: f64, h: f64) -> bool {
+        if m.is_empty() || w <= 1.0 || h <= 1.0 {
+            return false;
+        }
+        self.camera.fit_extent(&m.padded(0.06, 0.0), w, h);
+        true
+    }
+
     /// Switches projection, keeping the centre and the ground scale.
     /// Bookmarks move with it, so they still show the same place.
     pub fn set_projection(&mut self, p: Projection) {
@@ -3016,9 +3766,13 @@ impl Map {
         self.layers.iter().fold(Extent::EMPTY, |e, l| e.union(&l.selection_extent()))
     }
 
+    /// Clears visible row selections and ids parked for a streamed layer's next compatible read.
     pub fn clear_selection(&mut self) {
         for l in &mut self.layers {
             l.selection.clear();
+            if let Some(source) = &mut l.source {
+                source.saved_selection.clear();
+            }
         }
     }
 
@@ -3030,7 +3784,10 @@ impl Map {
 
     /// Every feature under a point in the visible layers `keep` accepts: top layer first and, in
     /// a layer, the one drawn on top first. At most `limit` of them; with `first_layer`, only
-    /// those of the top layer with any.
+    /// those of the top layer with any. A shape whose kept box ([`Layer::projected_extents`]) is
+    /// farther than `tol` (and a rounding margin, see `box_may_hit`) isn't read: so one with a
+    /// place the projection can't show (its ring has a gap, through which its inside would run on
+    /// past it) is hit only in or near its box, as it is drawn.
     pub fn hits_at(
         &mut self,
         p: Coord,
@@ -3057,12 +3814,18 @@ impl Map {
             // Only features drawn: the definition query and the display filters let them through.
             let rows = l.drawn_rows(scale);
             let id = l.id;
-            let proj = l.projected_in(&flat, &key);
-            let hits = proj
+            l.projected_in(&flat, &key);
+            let boxes = l.projected_extents();
+            let hits = l
+                .projected_cache()
                 .iter()
                 .enumerate()
                 .rev()
-                .filter(|(row, g)| rows.get(*row) == Some(&true) && g.as_ref().is_some_and(|g| g.hit(p, tol)))
+                .filter(|(row, g)| {
+                    // A point is measured sooner than its box.
+                    let near = |g: &Geometry| matches!(g, Geometry::Point(_)) || boxes.get(*row).is_none_or(|e| box_may_hit(e, p, tol));
+                    rows.get(*row) == Some(&true) && g.as_ref().is_some_and(|g| near(g) && g.hit(p, tol))
+                })
                 .map(|(row, _)| (id, row));
             out.extend(hits.take(limit - out.len()));
         }
@@ -3075,7 +3838,8 @@ impl Map {
         self.layers.iter_mut().filter(move |l| l.visible && l.selectable && l.in_scale_range(scale) && !held.contains(&l.id))
     }
 
-    /// Rows of each selectable, visible layer inside a rectangle in the camera's coordinates.
+    /// Rows of each selectable, visible layer inside a rectangle in the camera's coordinates. A
+    /// shape whose kept box ([`Layer::projected_extents`]) misses it isn't read.
     pub fn hits_in(&mut self, e: &Extent, scale: f64) -> Vec<(u32, Vec<usize>)> {
         let (flat, key) = (self.flat(), self.projection.code());
         let mut out = Vec::new();
@@ -3083,11 +3847,16 @@ impl Map {
             // Only features drawn: the definition query and the display filters let them through.
             let rows = l.drawn_rows(scale);
             let id = l.id;
+            l.projected_in(&flat, &key);
+            let boxes = l.projected_extents();
             let hits: Vec<usize> = l
-                .projected_in(&flat, &key)
+                .projected_cache()
                 .iter()
                 .enumerate()
-                .filter(|(r, g)| rows.get(*r) == Some(&true) && g.as_ref().is_some_and(|g| g.intersects_extent(e)))
+                .filter(|(r, g)| {
+                    rows.get(*r) == Some(&true)
+                        && g.as_ref().is_some_and(|g| boxes.get(*r).is_none_or(|b| b.intersects(e)) && g.intersects_extent(e))
+                })
                 .map(|(r, _)| r)
                 .collect();
             if !hits.is_empty() {
@@ -3096,6 +3865,17 @@ impl Map {
         }
         out
     }
+}
+
+/// Whether a shape with the box `e` can be within `tol` of `p` ([`Geometry::hit`]): false only
+/// when it can't. The box is widened by a little more than `tol`, as the place of a segment nearest
+/// to `p` is rounded, so `hit` may find one at the very limit a hair outside its own box.
+fn box_may_hit(e: &Extent, p: Coord, tol: f64) -> bool {
+    let tol = tol.abs();
+    // Some thousands of times the rounding of the largest coordinate that goes into a distance:
+    // 0.02 mm on Web Mercator.
+    let size = e.min_x.abs().max(e.max_x.abs()).max(e.min_y.abs()).max(e.max_y.abs()).max(tol);
+    e.padded(0.0, tol + size * 1e-12).contains(p)
 }
 
 /// The reference scales a layer takes (1:N), as [`Layer::reference_scale`].
@@ -3146,16 +3926,20 @@ impl Map {
     pub fn slots(&self) -> Vec<Slot<'_>> {
         let Map {
             name: _,
+            offline_area_id: _,
             layers,
             service_groups,
             groups: _,
             basemap: _,
+            paper: _,
             tiles,
             camera: _,
             bookmarks: _,
             graticule: _,
             graticule_type: _,
             graticule_crs: _,
+            graticule_on_top: _,
+            graticule_color: _,
             projection: _,
             popup_mode: _,
             label_display: _,
@@ -3281,6 +4065,7 @@ impl Layer {
             anonymous: _,
             instance_id: _,
             projected: _,
+            projected_own: _,
             display: _,
             display_rejected: _,
             display_levels: _,
@@ -3290,6 +4075,12 @@ impl Layer {
             projected_rev: _,
             projected_for: _,
             projected_crs: _,
+            lonlat: _,
+            unplaced: _,
+            flat_unplaced: _,
+            extent_cache: _,
+            row_boxes: _,
+            drawn: _,
             view_memory: _,
             geometry_kinds: _,
             geometry_rev: _,
@@ -3307,6 +4098,8 @@ impl Layer {
             crs_incomplete: _,
             zm_dropped: _,
             windowed: _,
+            held_in: _,
+            shown_in: _,
         } = dataset;
         if let Some(v) = provenance {
             out.push((LayerRole::Dataset, v.as_str(), true, paths::is_local(v)));
@@ -3344,31 +4137,303 @@ impl Layer {
     }
 }
 
+/// A layer's extent in longitude/latitude for its rows at a geometry revision in a coordinate
+/// system ([`Layer::extent`]), behind a lock, as it is worked out through `&self`.
+#[derive(Debug, Default)]
+struct ExtentCache(std::sync::Mutex<Option<ExtentKept>>);
+
+#[derive(Clone, Debug)]
+struct ExtentKept {
+    rev: u64,
+    /// The rows it was worked out from, without keeping them: a change through a copy, or in
+    /// place (which moves the rows out from under a weak reference), makes them other rows, and
+    /// an allocation freed and reused is never taken for them.
+    rows: std::sync::Weak<Vec<rustgis_data::Feature>>,
+    len: usize,
+    crs: Crs,
+    extent: Extent,
+}
+
+impl Clone for ExtentCache {
+    fn clone(&self) -> Self {
+        ExtentCache(std::sync::Mutex::new(self.0.lock().unwrap_or_else(|e| e.into_inner()).clone()))
+    }
+}
+
+impl ExtentCache {
+    /// [`Dataset::lonlat_extent`] of `ds` at revision `rev`, kept until its rows, revision or
+    /// system change. Longitude/latitude rows are boxed as they are, which needs no keeping.
+    fn get(&self, ds: &Dataset, rev: u64) -> Extent {
+        let crs = ds.coord_crs();
+        if crs == Crs::LonLat {
+            return ds.extent();
+        }
+        let (rows, len) = (ds.features.allocation_key(), ds.features.len());
+        let mut kept = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(k) = kept.as_ref()
+            && k.rows.ptr_eq(&rows)
+            && (k.rev, k.len, k.crs) == (rev, len, crs)
+        {
+            return k.extent;
+        }
+        let extent = ds.lonlat_extent();
+        *kept = Some(ExtentKept { rev, rows, len, crs, extent });
+        extent
+    }
+}
+
+/// A held layer's count of features with a place that can't be given in longitude/latitude, at
+/// a geometry revision in a coordinate system ([`Layer::unplaced`]).
+#[derive(Clone, Debug)]
+struct Unplaced {
+    rev: u64,
+    crs: Option<Crs>,
+    count: Result<usize, String>,
+}
+
+impl Default for Unplaced {
+    fn default() -> Self {
+        Unplaced { rev: u64::MAX, crs: None, count: Ok(0) }
+    }
+}
+
+impl Unplaced {
+    /// Whether it is of `layer`'s geometry as it is now.
+    fn fits(&self, layer: &Layer) -> bool {
+        self.crs == Some(layer.dataset.coord_crs()) && self.rev == layer.geometry_rev
+    }
+}
+
+/// Which of a layer's drawings a frame made: its flat projection ([`Layer::projected_in`]) or its
+/// longitude/latitude copy ([`Layer::lonlat_in`], [`Layer::count_unplaced`]).
+#[derive(Clone, Copy, Debug, Default)]
+struct DrawnBy {
+    flat: bool,
+    lonlat: bool,
+}
+
+/// A layer's geometry in longitude/latitude, made from its rows at a geometry revision in a
+/// coordinate system ([`Layer::lonlat_in`]).
+#[derive(Clone, Debug, Default)]
+struct LonLatCopy {
+    geoms: std::sync::Arc<Vec<Option<Geometry>>>,
+    /// Its size, counted once when it is made ([`Layer::view_cache_bytes`]).
+    bytes: usize,
+    rev: u64,
+    crs: Option<Crs>,
+}
+
+impl LonLatCopy {
+    /// Whether it is of `layer`'s rows as they are now.
+    fn fits(&self, layer: &Layer) -> bool {
+        self.crs == Some(layer.dataset.coord_crs()) && self.rev == layer.geometry_rev && self.geoms.len() == layer.dataset.features.len()
+    }
+}
+
+/// A view in map units, with the projection and the system the map's coordinates are in
+/// ([`Map::own_system`]), for a streamed layer in that system to read by
+/// ([`Map::sync_sources_in`]).
+struct MapView<'a> {
+    flat: &'a projection::Flat,
+    system: Crs,
+    view: Extent,
+}
+/// A layer's projected geometry ([`Layer::projected_cache`]) from its fields: its own rows when
+/// `own`, else the copies.
+fn shapes_of<'a>(own: bool, rows: &'a rustgis_data::Features, copies: &'a [Option<Geometry>]) -> Shapes<'a> {
+    if own { Shapes::Rows(rows) } else { Shapes::Copies(copies) }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use rustgis_data::{Field, FieldType, Value};
     use rustgis_geom::lonlat_to_merc;
 
+    /// An actual in-memory file reader with a saved schema that differs from its fresh header.
+    fn linked_schema_layer(saved: &[&str], fresh: &[&str]) -> Layer {
+        let mut ds = Dataset::new("Sites", GeometryType::Point, fresh.iter().map(|name| Field::new(*name, FieldType::Integer)).collect());
+        ds.push(Some(Geometry::Point(Coord::new(1.0, 1.0))), fresh.iter().enumerate().map(|(i, _)| Value::Int(10 + i as i64)).collect());
+        let bytes = std::sync::Arc::new(rustgis_data::source::fgb::write(&ds).unwrap());
+        let handle = rustgis_data::source::open_shared("sites.fgb", bytes, None).unwrap();
+        let mut layer = Layer::new_streamed(1, source::SourceLayer::from_path("sites.fgb", None, handle));
+        layer.dataset.fields = saved.iter().map(|name| Field::new(*name, FieldType::Integer)).collect();
+        layer
+    }
+
     #[test]
-    fn only_canonical_reader_dimension_notices_can_replace_export_warnings() {
-        for count in [Some(1), Some(25), None] {
-            assert!(reader_noted_zm(&rustgis_data::zm_note(count)));
-        }
-        for detail in
-            ["declares Z or M coordinates on 2", "contains Z or M coordinates on 1", "declares Z or M coordinates on an unknown number of"]
-        {
-            assert!(reader_noted_zm(&format!("GDAL: 'a layer' {detail} source feature(s); conversion keeps only XY coordinates")));
-        }
-        for unknown in [
-            "a custom provider has a Z/M flag",
-            "the source couldn't be checked for Z or M values",
-            "GDAL: 'x' contains Z or M coordinates on perhaps source feature(s); conversion keeps only XY coordinates",
-            "GDAL: 'x' contains Z or M coordinates on 0 source feature(s); conversion keeps only XY coordinates",
+    fn linked_source_schema_additions_reach_views_whole_reads_and_exports() {
+        let mut layer = linked_schema_layer(&["rank"], &["rank", "download"]);
+        let (all, report) = layer.load_all_reported().unwrap();
+        assert_eq!(all.fields.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["rank", "download"]);
+        assert_eq!(all.features.value(0, 1), &Value::Int(11));
+        assert_eq!(report.messages.iter().filter(|n| n.contains("1 field") && n.contains("download")).count(), 1);
+        let (_, exported) = layer.chunk_export().unwrap().unwrap();
+        assert_eq!(exported.fields, all.fields);
+        layer.sync_source(&Extent::new(-180.0, -80.0, 180.0, 80.0), true);
+        assert_eq!(layer.dataset.fields, all.fields);
+        assert_eq!(layer.dataset.features.value(0, 1), &Value::Int(11));
+        let notices = layer.source.as_mut().unwrap().take_read_notes();
+        assert_eq!(notices.iter().filter(|n| n.contains("1 field") && n.contains("download")).count(), 1);
+        layer.sync_source(&Extent::new(-180.0, -80.0, 180.0, 80.0), true);
+        assert!(layer.source.as_mut().unwrap().take_read_notes().is_empty());
+    }
+
+    #[test]
+    fn linked_source_schema_changes_refuse_positional_values_and_keep_saved_fields() {
+        for (saved, fresh) in [
+            (&["rank", "other"][..], &["other"][..]),
+            (&["rank", "other"][..], &["other", "rank"][..]),
+            (&["rank"][..], &["new", "rank"][..]),
         ] {
-            assert!(!reader_noted_zm(unknown));
+            let mut layer = linked_schema_layer(saved, fresh);
+            let kept = layer.dataset.fields.clone();
+            let error = layer.load_all().unwrap_err();
+            assert!(error.contains("Reload Data"), "{error}");
+            assert!(layer.load_all_counted_up_to(1 << 20, "fixture budget").unwrap_err().contains("Reload Data"));
+            assert!(layer.chunk_export().is_err());
+            layer.sync_source(&Extent::new(-180.0, -80.0, 180.0, 80.0), true);
+            assert!(layer.dataset.features.is_empty());
+            assert_eq!(layer.dataset.fields, kept);
+            assert!(layer.source.as_ref().unwrap().error.as_deref().unwrap().contains("Reload Data"));
         }
-        assert!(!reader_noted_zm(&rustgis_data::zm_note(Some(0))));
+        let mut layer = linked_schema_layer(&["rank"], &["rank"]);
+        layer.dataset.fields[0].ty = FieldType::Double;
+        assert!(layer.load_all().is_err(), "a changed declared type also needs explicit reload");
+    }
+
+    /// The renderer's direct Shapefile chunks must not bypass a schema refusal, and an
+    /// in-session refusal clears already loaded rows instead of keeping an old window visible.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn linked_source_schema_refusal_hides_old_rows_and_render_chunks() {
+        let path = std::env::temp_dir().join(format!("rustgis-linked-schema-{}.shp", std::process::id()));
+        assert!(!path.exists());
+        let seed = linked_schema_layer(&["rank"], &["rank"]).load_all().unwrap();
+        rustgis_data::io::write_path(&seed, &path).unwrap();
+        let handle = rustgis_data::source::open_path(&path, None).unwrap();
+        let source = source::SourceLayer::from_path(path.to_str().unwrap(), None, handle);
+        let mut layer = Layer::new_streamed(1, source);
+        assert!(layer.source.as_ref().unwrap().chunk_source().is_some());
+        let view = Extent::new(-180.0, -80.0, 180.0, 80.0);
+        layer.sync_source(&view, true);
+        assert_eq!(layer.dataset.features.len(), 1);
+        layer.dataset.fields[0].name = "saved_old_name".into();
+        layer.sync_source(&view, true);
+        assert!(layer.dataset.features.is_empty());
+        let source = layer.source.as_ref().unwrap();
+        assert!(source.error.as_deref().unwrap().contains("saved_old_name"));
+        assert!(source.chunk_source().is_none(), "render traversal must honor the refusal");
+        // Reconciled saved fields recover at the same view, without a pan or reopen.
+        layer.dataset.fields[0].name = "rank".into();
+        layer.sync_source(&view, true);
+        assert_eq!(layer.dataset.features.len(), 1);
+        assert!(layer.source.as_ref().unwrap().error.is_none());
+        assert!(layer.source.as_ref().unwrap().chunk_source().is_some());
+        // An explicitly replaced source adopts its header, preserves matching aliases and
+        // names saved columns that disappeared; old window rows cannot survive the change.
+        layer.dataset.fields[0].alias = Some("Rank".into());
+        layer.dataset.fields.push(Field::new("gone", FieldType::Integer));
+        let moved = symbology::MovedLabel { id: layer.dataset.features.row(0).unwrap().id(), at: [4.0, 5.0] };
+        layer.labels.default.moved.push(moved);
+        let mut class = layer.labels.default.clone();
+        class.name = "Subset".into();
+        layer.labels.classes.push(class);
+        let previous = layer.replacement_revision();
+        layer.refresh_replaced_source().unwrap();
+        assert!(layer.labels.in_order().all(|class| class.moved.is_empty()));
+        assert_ne!(layer.replacement_revision(), previous, "the prior contents no longer own selected vertices");
+        assert!(layer.dataset.features.is_empty());
+        assert_eq!(layer.dataset.fields.len(), 1);
+        assert_eq!(layer.dataset.fields[0].alias.as_deref(), Some("Rank"));
+        let notes = layer.source.as_mut().unwrap().take_read_notes();
+        assert!(notes.iter().any(|n| n.contains("1 saved column") && n.contains("'gone'")), "{notes:?}");
+        assert_eq!(notes.iter().filter(|n| n.contains("2 saved label move(s) reset")).count(), 1);
+        layer.sync_source(&view, true);
+        assert_eq!(layer.dataset.features.len(), 1);
+        layer.labels.default.moved.push(moved);
+        layer.labels.classes[0].moved.push(moved);
+        std::fs::remove_file(&path).unwrap();
+        let previous = layer.replacement_revision();
+        assert!(layer.refresh_replaced_source().is_err());
+        assert!(layer.labels.in_order().all(|class| class.moved.is_empty()));
+        let notes = layer.source.as_mut().unwrap().take_read_notes();
+        assert_eq!(notes.iter().filter(|n| n.contains("2 saved label move(s) reset")).count(), 1);
+        assert_ne!(layer.replacement_revision(), previous, "a failed replacement also invalidates ownership of the old contents");
+        assert!(layer.dataset.features.is_empty(), "a failed replacement cannot leave rows from the previous file drawn");
+        assert_eq!(layer.dataset.fields[0].alias.as_deref(), Some("Rank"));
+        drop(layer);
+        for extension in ["shp", "shx", "dbf", "prj", "cpg"] {
+            let _ = std::fs::remove_file(path.with_extension(extension));
+        }
+    }
+
+    /// A schema refusal hides rows temporarily rather than discarding selected feature ids.
+    /// Repeated refusals retain parked ids, and the same view restores their selection on read.
+    #[test]
+    fn linked_source_schema_refusal_preserves_selection_until_recovery() {
+        let mut map = Map::new("Sources");
+        let id = map.add_layer(linked_schema_layer(&["rank"], &["rank"]));
+        let layer = map.layer_mut(id).unwrap();
+        let view = Extent::new(-180.0, -80.0, 180.0, 80.0);
+        layer.sync_source(&view, true);
+        layer.selection = vec![0];
+        let selected = layer.selected_ids();
+        assert_eq!(selected.len(), 1);
+        layer.dataset.fields[0].name = "saved_old_name".into();
+        for _ in 0..2 {
+            layer.sync_source(&view, true);
+            assert!(layer.dataset.features.is_empty());
+            assert!(layer.selection.is_empty());
+            assert_eq!(layer.selected_ids(), selected, "a refused window must retain its selected ids");
+        }
+        layer.dataset.fields[0].name = "rank".into();
+        layer.sync_source(&view, true);
+        assert_eq!(layer.selection, [0]);
+        assert_eq!(layer.selected_ids(), selected);
+        assert!(layer.source.as_ref().unwrap().saved_selection.is_empty());
+        // An explicit Clear Selection during a later refusal cancels that restoration.
+        layer.dataset.fields[0].name = "saved_old_name".into();
+        layer.sync_source(&view, true);
+        assert_eq!(layer.selected_ids(), selected);
+        map.clear_selection();
+        let layer = map.layer_mut(id).unwrap();
+        assert!(layer.selected_ids().is_empty(), "Clear Selection also clears the parked ids");
+        layer.dataset.fields[0].name = "rank".into();
+        layer.sync_source(&view, true);
+        assert!(layer.selection.is_empty(), "cleared selection cannot reappear on recovery");
+    }
+
+    /// A saved native-date prefix can gain a trailing field before any view sync. Whole reads,
+    /// chunk exports and views all adopt that same source header without epoch reinterpretation.
+    #[test]
+    fn linked_source_schema_native_parquet_dates_allow_trailing_fields() {
+        let fields = vec![Field::new("issued", FieldType::Date), Field::new("download", FieldType::Integer)];
+        let mut ds = Dataset::new("Permits", GeometryType::Point, fields.clone());
+        let date = Value::parse("2026-11-27", FieldType::Date);
+        ds.push(Some(Geometry::Point(Coord::new(1.0, 1.0))), vec![date.clone(), Value::Int(11)]);
+        let bytes = std::sync::Arc::new(rustgis_data::io::write_bytes(&ds, "parquet").unwrap().0);
+        let handle = rustgis_data::source::open_shared("permits.parquet", bytes, None).unwrap();
+        let mut layer = Layer::new_streamed(1, source::SourceLayer::from_path("permits.parquet", None, handle));
+        layer.dataset.fields.truncate(1);
+        let (all, report) = layer.load_all_reported().unwrap();
+        assert_eq!(all.fields, fields);
+        assert_eq!(all.features.value(0, 0), &date);
+        assert_eq!(all.features.value(0, 1), &Value::Int(11));
+        assert_eq!(report.messages.iter().filter(|n| n.contains("1 field") && n.contains("download")).count(), 1);
+        assert_eq!(layer.chunk_export().unwrap().unwrap().1.fields, fields);
+        layer.sync_source(&Extent::new(-180.0, -80.0, 180.0, 80.0), true);
+        assert_eq!(layer.dataset.fields, fields);
+        assert_eq!(layer.dataset.features.value(0, 0), &date);
+        assert_eq!(layer.dataset.features.value(0, 1), &Value::Int(11));
+    }
+
+    #[test]
+    fn linked_source_schema_clean_reads_have_no_change_notice() {
+        let mut layer = linked_schema_layer(&["rank"], &["rank"]);
+        assert!(layer.load_all_reported().unwrap().1.messages.is_empty());
+        layer.sync_source(&Extent::new(-180.0, -80.0, 180.0, 80.0), true);
+        assert!(layer.source.as_mut().unwrap().take_read_notes().is_empty());
     }
 
     /// A text field an old project lists for a source's date column becomes a date field, unless
@@ -3439,15 +4504,14 @@ mod tests {
         assert!(rustgis_data::query::parse_fields("starts_on <= ends_on", &Dataset::new("", GeometryType::Point, current)).is_ok());
     }
 
-    /// Previously omitted INT96 fields can now be present between saved columns, or after them.
-    /// Refusal keeps the saved schema intact and prevents shifted or silently omitted values.
+    /// Previously omitted INT96 fields inserted between saved columns would shift their values.
+    /// Refusal keeps that saved schema intact; a matching prefix can safely gain trailing fields.
     #[test]
     fn newly_read_date_columns_refuse_stale_saved_field_positions() {
         let fields = vec![Field::new("name", FieldType::Text), Field::new("population", FieldType::Integer)];
         let layer = Layer::new(1, Dataset::new("old", GeometryType::Point, fields.clone()));
         for source in [
             vec![fields[0].clone(), Field::new("legacy_time", FieldType::DateTime), fields[1].clone()],
-            vec![fields[0].clone(), fields[1].clone(), Field::new("legacy_time", FieldType::DateTime)],
             vec![Field::new("name", FieldType::DateTime), fields[0].clone(), fields[1].clone()],
         ] {
             let mut saved = fields.clone();
@@ -3458,6 +4522,8 @@ mod tests {
             layer.date_fields_from_source(&mut fresh, &source, "GeoParquet").unwrap();
             assert_eq!(fresh, source);
         }
+        let appended = vec![fields[0].clone(), fields[1].clone(), Field::new("legacy_time", FieldType::DateTime)];
+        assert_eq!(layer.fields_from_source(&appended, "GeoParquet").unwrap(), appended);
     }
 
     #[test]
@@ -3882,6 +4948,87 @@ mod tests {
         assert!(!m.layer(id).unwrap().is_cached("mercator"));
     }
 
+    /// On a map in the system a layer is held in, the geometry frames read for exact positions
+    /// (labels, selection: [`Layer::projected_in`]) is its own rows, read in place: no copy is
+    /// made or counted, an edit shows at once, and its thinned copy is made from those rows. A map
+    /// in another system draws a copy, as before (#2032 C2f).
+    #[test]
+    fn a_held_layer_on_a_map_in_its_own_system_shares_its_rows() {
+        let n = lod::THIN_ABOVE + 1000;
+        let mut d = Dataset::new("zigzag", GeometryType::Polyline, vec![]);
+        let run: Vec<Coord> = (0..n)
+            .map(|i| Coord::new(500_000.0 + 100_000.0 * i as f64 / n as f64, 5_316_000.0 + if i % 2 == 0 { 1.0 } else { -1.0 }))
+            .collect();
+        d.push(Some(Geometry::Line(vec![run.clone()])), vec![]);
+        d.held_in = Crs::Epsg(32632);
+        let mut l = Layer::new(1, d);
+        let own = projection::Flat::of(&Projection::Custom("EPSG:32632".into()));
+        let before = l.view_cache_bytes();
+        let stored = l.dataset.features.geometry(0).cloned();
+        let drawn = l.projected_in(&own, "utm");
+        assert!(matches!(drawn, Shapes::Rows(_)), "its own rows");
+        assert_eq!(drawn.get(0), stored.as_ref());
+        assert_eq!(l.projected_extents(), &[l.dataset.features.geometry(0).unwrap().extent()]);
+        assert!(l.projected.is_empty());
+        assert!(l.view_cache_bytes() < before + 64 * 1024, "no copy counted: {} then {}", before, l.view_cache_bytes());
+        assert!(l.is_cached("utm"));
+        // Thinned from its rows, its ends as held.
+        let thinned = l.thinned_in(&own, "utm", 1_000.0).get(0).cloned().unwrap();
+        assert!(lod::vertices(&thinned) < n / 40);
+        let Geometry::Line(parts) = &thinned else { panic!("a line") };
+        assert_eq!((parts[0][0], *parts[0].last().unwrap()), (run[0], *run.last().unwrap()));
+        // An edit: the cache is made again, still its rows.
+        l.dataset.features[0].geometry = Some(Geometry::Line(vec![run[..2].to_vec()]));
+        l.touch_geometry();
+        assert!(!l.is_cached("utm"));
+        assert!(l.projected_cache().is_empty(), "the rows aren't paired with extents made before the edit");
+        assert_eq!(l.projected_in(&own, "utm").get(0), Some(&Geometry::Line(vec![run[..2].to_vec()])));
+        // A copy of the layer (an undo snapshot, a drawing off the UI thread) shares it.
+        let copy = l.clone();
+        assert!(copy.projected_cache().same(l.projected_cache()));
+        // On a map in another system, a copy, converted.
+        let other = projection::Flat::of(&Projection::Custom("EPSG:25832".into()));
+        let drawn = l.projected_in(&other, "etrs");
+        assert!(matches!(drawn, Shapes::Copies(_)));
+        assert_ne!(drawn.get(0), stored.as_ref());
+        assert!(!l.projected.is_empty());
+    }
+
+    /// A layer held in the system its map is drawn in gets display copies made from its own rows,
+    /// simplified as they are, with nothing converted and no full copy of it on the map; a map in
+    /// another system makes none (it draws the projected copy, as before), and a projection made
+    /// there drops those copies.
+    #[test]
+    fn a_held_layer_gets_display_copies_on_a_map_in_its_own_system() {
+        let utm = Crs::Epsg(32632);
+        let n = lod::THIN_ABOVE + 1000;
+        let mut d = Dataset::new("zigzag", GeometryType::Polyline, vec![]);
+        // Some 100 km east from 9°E at 48°N, zigzagging a metre either side.
+        let run: Vec<Coord> = (0..n)
+            .map(|i| Coord::new(500_000.0 + 100_000.0 * i as f64 / n as f64, 5_316_000.0 + if i % 2 == 0 { 1.0 } else { -1.0 }))
+            .collect();
+        d.push(Some(Geometry::Line(vec![run.clone()])), vec![]);
+        d.held_in = utm;
+        let mut l = Layer::new(1, d);
+        let own = projection::Flat::of(&Projection::Custom("EPSG:32632".into()));
+        assert!(l.prepare_display(&own, 1_000.0, false));
+        assert!(l.projected_cache().is_empty(), "no copy of the whole layer on the map");
+        let (g, extents) = l.display_cache().unwrap();
+        let Some(Geometry::Line(parts)) = &g[0] else { panic!("a line") };
+        assert!(lod::vertices(g[0].as_ref().unwrap()) < n / 40, "{}", lod::vertices(g[0].as_ref().unwrap()));
+        // Its ends exactly as held.
+        assert_eq!((parts[0][0], *parts[0].last().unwrap()), (run[0], *run.last().unwrap()));
+        assert_eq!(extents, &[l.dataset.features[0].geometry.as_ref().unwrap().extent()]);
+        // On a map in another system, and on Web Mercator, none is made.
+        let other = projection::Flat::of(&Projection::Custom("EPSG:25832".into()));
+        assert!(!l.prepare_display(&other, 1_000.0, false));
+        assert!(!l.prepare_display(&projection::Flat::Mercator, 1_000.0, false));
+        // Drawn there, the copies made for its own system go.
+        assert!(l.prepare_display(&own, 1_000.0, false));
+        l.projected_in(&other, "etrs");
+        assert!(l.display_levels.is_empty());
+    }
+
     #[test]
     fn display_projection_is_lazy_shared_bounded_and_invalidated() {
         let flat = projection::Flat::Mercator;
@@ -3906,14 +5053,14 @@ mod tests {
         // Requesting exact positions remains exact and drops the optional display copy.
         assert_eq!(copy.projected().len(), 1);
         assert!(copy.display_cache().is_none());
-        assert_eq!(lod::vertices(copy.projected_cache()[0].as_ref().unwrap()), lod::THIN_ABOVE + 1000);
+        assert_eq!(lod::vertices(copy.projected_cache().get(0).unwrap()), lod::THIN_ABOVE + 1000);
         l.touch_geometry();
         assert!(l.display_cache().is_none());
         assert!(l.prepare_display(&flat, 24_000.0, false));
         l.clear_cache();
         assert!(l.display_cache().is_none());
         assert_eq!(l.view_cache_bytes(), rustgis_data::source::memory::features_bytes(&original));
-        assert!(lod::display(&original, 0, 12, 1, false).is_none());
+        assert!(lod::display(&original, lod::Rows::LonLat, 0, 12, 1, false).is_err());
         assert!(!long_line(100).prepare_display(&flat, 12_000.0, false));
         assert_eq!(l.dataset.features, original);
     }
@@ -3976,7 +5123,42 @@ mod tests {
         assert!(chunk.display_cache().is_none());
         // Budget exhaustion falls back to the original, fully projected geometry.
         let full = flat.project(chunk.dataset.features[0].geometry.as_ref().unwrap());
-        assert_eq!(chunk.thinned_in(&flat, "mercator", 1e6), &[Some(full)]);
+        assert_eq!(chunk.thinned_in(&flat, "mercator", 1e6), [Some(full)]);
+    }
+
+    /// #2678: a layer read in place counts its source's features, not the view's: whatever the
+    /// source says (even `u64::MAX`), `None` when it doesn't; any other layer counts what it holds.
+    #[test]
+    fn a_layer_read_in_place_counts_its_source() {
+        struct Says(rustgis_data::source::SourceInfo);
+        impl rustgis_data::source::FeatureSource for Says {
+            fn info(&self) -> &rustgis_data::source::SourceInfo {
+                &self.0
+            }
+            fn read(&self, _: &rustgis_data::source::Request) -> rustgis_data::Result<rustgis_data::source::Batch> {
+                Ok(rustgis_data::source::Batch::default())
+            }
+        }
+        let mut ds = Dataset::new("sites", GeometryType::Point, vec![Field::new("n", FieldType::Integer)]);
+        ds.push(Some(Geometry::Point(Coord::new(1.0, 1.0))), vec![Value::Int(1)]);
+        let bytes = std::sync::Arc::new(rustgis_data::source::fgb::write(&ds).unwrap());
+        let info = rustgis_data::source::open_shared("sites.fgb", bytes, None).unwrap().info().clone();
+        for count in [Some(101_082), Some(u64::MAX), Some(0), None] {
+            let src = source::SourceLayer::from_path(
+                "sites.fgb",
+                None,
+                Box::new(Says(rustgis_data::source::SourceInfo { count, ..info.clone() })),
+            );
+            let l = Layer::new_streamed(1, src);
+            assert!(l.dataset.features.is_empty());
+            assert_eq!(l.feature_count(), count);
+        }
+        // Not open yet: nothing to say.
+        assert_eq!(Layer::new_streamed(1, source::SourceLayer::default()).feature_count(), None);
+        let mut held = Layer::new(2, ds);
+        assert_eq!(held.feature_count(), Some(1));
+        held.definition_query = Some("n > 5".into());
+        assert_eq!(held.feature_count(), Some(1), "a definition query doesn't change the size");
     }
 
     /// #1456: a view holding more features than it reads keeps its limit of the definition
@@ -4036,7 +5218,7 @@ mod tests {
                 page: Some(std::sync::Arc::new(rustgis_data::query::SeriesPage { feature_id: 1, name: number.to_string(), number })),
                 ..Default::default()
             };
-            l.sync_source_with(&view, true, &env);
+            l.sync_source_with(&view, None, true, &env);
             assert_eq!(l.dataset.features.len(), 1);
             assert_eq!(l.dataset.value(0, 0), &Value::Int(number as i64 - 1));
             assert_eq!(l.drawn_rows_with(1e6, &env), [true]);
@@ -4052,10 +5234,10 @@ mod tests {
     #[test]
     fn geometry_only_lod_does_not_charge_for_unused_extents() {
         let l = long_line(100);
-        let copy = lod::project_budgeted(&l.dataset.features, 20, usize::MAX).unwrap();
+        let copy = lod::project_budgeted(&l.dataset.features, lod::Rows::LonLat, 20, usize::MAX).unwrap();
         let budget = lod::cache_bytes(&copy);
-        assert_eq!(lod::project_budgeted(&l.dataset.features, 20, budget).unwrap(), copy);
-        assert!(lod::display(&l.dataset.features, 0, 20, budget, true).is_none());
+        assert_eq!(lod::project_budgeted(&l.dataset.features, lod::Rows::LonLat, 20, budget).unwrap(), copy);
+        assert!(lod::display(&l.dataset.features, lod::Rows::LonLat, 0, 20, budget, true).is_err());
     }
 
     /// Tilted bands and zoom reversals reuse bounded display levels shared by snapshots.
@@ -4119,7 +5301,7 @@ mod tests {
         l.projected();
         assert_eq!(l.display_levels.len(), 1);
         let base = l.view_memory.base(&l.dataset.features, &l.projected, &l.projected_extents);
-        let copy = lod::project_budgeted(&l.dataset.features, lod::level(24_000.0).unwrap(), usize::MAX).unwrap();
+        let copy = lod::project_budgeted(&l.dataset.features, lod::Rows::LonLat, lod::level(24_000.0).unwrap(), usize::MAX).unwrap();
         let extra = lod::cache_bytes(&copy);
         let mut source = source::SourceLayer::default();
         source.byte_budget = base + display_bytes + extra;
@@ -4176,13 +5358,151 @@ mod tests {
         assert_eq!(lod::DISPLAY_BUILDS.get(), before + 4);
     }
 
+    /// A layer held in another system keeps its globe copy in longitude/latitude beside a flat
+    /// projection: hit-testing or snapping in Web Mercator doesn't make the globe convert it again.
+    #[test]
+    fn a_held_layers_globe_copy_and_flat_projection_are_kept_apart() {
+        let mut d = Dataset::new("held", GeometryType::Point, vec![]);
+        d.push(Some(Geometry::Point(Coord::new(11.5, 48.7))), vec![]);
+        d.hold_in(Crs::Epsg(32632)).unwrap();
+        let mut l = Layer::new(1, d);
+        let before = l.view_cache_bytes();
+        let globe = l.lonlat_in().as_ptr();
+        assert!(l.view_cache_bytes() > before, "the globe copy is counted in the layer's cache memory");
+        // A copy drawn only on the globe hands its copy back, with no flat projection to share.
+        let mut receiver = l.clone();
+        receiver.clear_cache();
+        receiver.adopt_cache(&l);
+        assert_eq!(receiver.lonlat_cache().as_ptr(), globe, "the globe copy wasn't adopted");
+        let Some(Geometry::Point(c)) = &l.lonlat_cache()[0] else { panic!("a point") };
+        assert!((c.x - 11.5).abs() < 1e-9 && (c.y - 48.7).abs() < 1e-9, "{c:?}");
+        l.projected();
+        assert!(l.is_cached("mercator"));
+        assert_eq!(l.lonlat_in().as_ptr(), globe, "the flat projection evicted the globe copy");
+        assert!(l.is_cached("mercator"), "the globe copy evicted the flat projection");
+        // An edit makes both again; clearing the caches drops both.
+        l.touch_geometry();
+        assert!(l.lonlat_cache().is_empty());
+        assert!(!l.lonlat_in().is_empty());
+        l.clear_cache();
+        assert!(l.lonlat_cache().is_empty());
+        // A layer in longitude/latitude has none: the globe draws its rows.
+        let mut plain = long_line(10);
+        assert!(plain.lonlat_in().is_empty());
+    }
+
+    /// A held layer is drawn straight into a map whose projection is a coordinate system: as it
+    /// is on a map in its own system, by the direct operation between the two on a map in another
+    /// (DHDN 3-degree Gauss-Krüger zone 3 on ETRS89 UTM 32N, whose datums differ: the way through
+    /// WGS 84 is 0.44 m off it, see `reproject.rs`), and through longitude/latitude on Web Mercator
+    /// and a world projection. A place outside the map's area isn't drawn on it, as before, and
+    /// isn't counted as one that can't be given in longitude/latitude.
+    #[test]
+    fn a_held_layer_is_drawn_straight_into_a_map_in_a_coordinate_system() {
+        let line = Geometry::Line(vec![vec![Coord::new(9.18, 48.78), Coord::new(9.2, 48.8)]]);
+        let held = |crs: Crs| {
+            let mut d = Dataset::new("held", GeometryType::Polyline, vec![]);
+            d.push(Some(line.clone()), vec![]);
+            d.hold_in(crs).unwrap();
+            Layer::new(1, d)
+        };
+        let flat = |code: &str| projection::Flat::of(&Projection::Custom(code.into()));
+        let coords = |g: &Geometry| {
+            let mut v = Vec::new();
+            g.for_each_coord(|c| v.push(c));
+            v
+        };
+        // On a map in its own system, its coordinates exactly.
+        let mut gk = held(Crs::Epsg(31467));
+        let stored = gk.dataset.features[0].geometry.clone().unwrap();
+        // PROJ 9.9.0 (northing first in EPSG:31467's own axis order):
+        //   echo "48.78 9.18" | cs2cs -f %.6f EPSG:4326 EPSG:31467  ->  5404737.597295 3513304.512454
+        //   echo "48.8 9.2"   | cs2cs -f %.6f EPSG:4326 EPSG:31467  ->  5406965.390660 3514768.524742
+        //   echo "5404737.597295 3513304.512454" | cs2cs -f %.6f EPSG:31467 EPSG:25832  ->  513223.740371 5403015.206314
+        //   echo "5406965.390660 3514768.524742" | cs2cs -f %.6f EPSG:31467 EPSG:25832  ->  514687.172659 5405242.103035
+        // ("DHDN to ETRS89 (2)"; through EPSG:4326 the first is 513223.539572 5403015.518478,
+        // 0.37 m away). Within a millimetre.
+        let near = |got: &[Coord], want: &[(f64, f64)]| {
+            assert_eq!(got.len(), want.len());
+            for (g, w) in got.iter().zip(want) {
+                assert!((g.x - w.0).abs() < 1e-3 && (g.y - w.1).abs() < 1e-3, "{g:?} vs PROJ {w:?}");
+            }
+        };
+        near(&coords(&stored), &[(3513304.512454, 5404737.597295), (3514768.524742, 5406965.390660)]);
+        let on_own = gk.projected_in(&flat("EPSG:31467"), "gk").get(0).cloned().unwrap();
+        assert_eq!(coords(&on_own), coords(&stored));
+        assert_eq!(gk.unplaced(), Some(&Ok(0)), "drawn as it is: none left out");
+        // On ETRS89 UTM 32N, the direct operation's result, not the way through WGS 84.
+        let utm = flat("EPSG:25832");
+        assert_eq!(utm.direct_system(), Some(Crs::Epsg(25832)));
+        let direct = Crs::Epsg(31467).to(Crs::Epsg(25832)).unwrap();
+        let to_lonlat = Crs::Epsg(31467).to(Crs::LonLat).unwrap();
+        let drawn = gk.projected_in(&utm, "utm").get(0).cloned().unwrap();
+        for (d, s) in coords(&drawn).into_iter().zip(coords(&stored)) {
+            let want = direct.point(s).unwrap();
+            assert!((d.x - want.x).abs() < 1e-6 && (d.y - want.y).abs() < 1e-6, "{d:?} vs {want:?}");
+            let via = utm.forward_checked(to_lonlat.point(s).unwrap()).unwrap();
+            assert!((d.x - via.x).hypot(d.y - via.y) > 0.1, "drawn through WGS 84: {d:?} vs {via:?}");
+        }
+        near(&coords(&drawn), &[(513223.740371, 5403015.206314), (514687.172659, 5405242.103035)]);
+        assert_eq!(gk.unplaced(), Some(&Ok(0)));
+        // Web Mercator and a world projection draw it from longitude/latitude, as before.
+        for (map, key) in [(projection::Flat::Mercator, "mercator"), (flat("ESRI:54030"), "robinson")] {
+            assert_eq!(map.direct_system(), None, "{key}");
+            let want = map.project(&to_lonlat.geometry(&stored));
+            assert_eq!(gk.projected_in(&map, key).get(0), Some(&want), "{key}");
+        }
+        // A place longitude/latitude can't give is counted where drawing goes through it (Web
+        // Mercator), and not on a map in the layer's own system, which draws it as it is.
+        let mut d = Dataset::new("wild", GeometryType::Point, vec![]);
+        d.push(Some(Geometry::Point(Coord::new(1e15, 5_400_000.0))), vec![]);
+        d.held_in = Crs::Epsg(31467);
+        let mut wild = Layer::new(3, d);
+        wild.projected_in(&projection::Flat::Mercator, "mercator");
+        assert_eq!(wild.unplaced(), Some(&Ok(1)));
+        wild.projected_in(&flat("EPSG:31467"), "gk");
+        assert_eq!(wild.unplaced(), Some(&Ok(0)), "drawn as it is");
+        // The globe, drawn from its longitude/latitude copy, leaves it out, and says so whatever
+        // the flat map drew since; a flat drawing of its own system adds nothing to it.
+        wild.lonlat_in();
+        assert_eq!(wild.unplaced(), Some(&Ok(1)), "the globe's");
+        wild.projected_in(&flat("EPSG:31467"), "gk");
+        assert_eq!(wild.unplaced(), Some(&Ok(1)), "still the globe's");
+        // A drawing made since its map was detached (an export) says only what it left out: one
+        // in the layer's own system, none, though the live map's globe left one out.
+        wild.drawn = DrawnBy::default();
+        assert!(wild.unplaced_drawn().is_none(), "not drawn");
+        wild.projected_in(&flat("EPSG:31467"), "gk");
+        assert_eq!(wild.unplaced_drawn(), Some(&Ok(0)));
+        wild.lonlat_in();
+        assert_eq!(wild.unplaced_drawn(), Some(&Ok(1)), "and the globe's when it draws it too");
+        // A layer held in Web Mercator is drawn on the Web Mercator map as it is.
+        let mut merc = held(Crs::WebMercator);
+        let stored_merc = merc.dataset.features[0].geometry.clone().unwrap();
+        let on_merc = merc.projected_in(&projection::Flat::Mercator, "mercator").get(0).cloned().unwrap();
+        assert_eq!(coords(&on_merc), coords(&stored_merc));
+        // A place far outside UTM 32N isn't drawn there, and isn't one longitude/latitude lacks.
+        let mut d = Dataset::new("far", GeometryType::Point, vec![]);
+        d.push(Some(Geometry::Point(Coord::new(50.0, 48.8))), vec![]);
+        d.hold_in(Crs::Epsg(31467)).unwrap();
+        let mut far = Layer::new(2, d);
+        let drawn = far.projected_in(&utm, "utm").get(0).cloned().unwrap();
+        assert!(coords(&drawn).iter().all(|c| !c.is_finite()), "{drawn:?}");
+        assert_eq!(far.unplaced(), Some(&Ok(0)));
+    }
+
     #[test]
     fn rejected_display_levels_are_not_rebuilt_on_unchanged_frames() {
         let flat = projection::Flat::Mercator;
         let mut l = long_line(lod::THIN_ABOVE + 1000);
         assert!(!l.prepare_display(&flat, 0.001, false));
         let built = lod::DISPLAY_BUILDS.get();
-        l.thinned_in(&flat, "mercator", 0.001);
+        let levels = lod::LEVEL_BUILDS.get();
+        let drawn = l.thinned_in(&flat, "mercator", 0.001).to_vec();
+        // The level the display attempt found saves too little isn't built again: the full
+        // projection is drawn, as when it was.
+        assert_eq!(lod::LEVEL_BUILDS.get(), levels, "the refused level is built once");
+        assert_eq!(l.projected_cache(), drawn[..]);
         assert!(!l.prepare_display(&flat, 0.001, false));
         assert_eq!(lod::DISPLAY_BUILDS.get(), built, "thinned_in builds geometry only");
         l.thinned_in(&flat, "mercator", 0.001);
@@ -4191,28 +5511,32 @@ mod tests {
         l.touch_geometry();
         assert!(!l.prepare_display(&flat, 0.001, false));
         assert_eq!(lod::DISPLAY_BUILDS.get(), built + 1, "a changed geometry must retry");
+        // A level no display attempt refused is built by thinned_in itself.
+        let levels = lod::LEVEL_BUILDS.get();
+        l.thinned_in(&flat, "mercator", 0.0005);
+        assert_eq!(lod::LEVEL_BUILDS.get(), levels + 1);
     }
 
     #[test]
     fn a_detailed_layer_draws_from_a_thinned_copy() {
         let flat = projection::Flat::Mercator;
         let mut l = long_line(lod::THIN_ABOVE + 1000);
-        let full = lod::vertices(l.projected()[0].as_ref().unwrap());
+        let full = lod::vertices(l.projected().get(0).unwrap());
         // Seen whole (about 40 km a pixel), one vertex every 8 km (the level under 12 km) is enough.
-        let thinned = lod::vertices(l.thinned_in(&flat, "mercator", 12_000.0)[0].as_ref().unwrap());
+        let thinned = lod::vertices(l.thinned_in(&flat, "mercator", 12_000.0).get(0).unwrap());
         assert!(thinned < full / 40, "{thinned} of {full} vertices drawn");
-        assert_eq!(lod::vertices(l.thinned_cache(12_000.0)[0].as_ref().unwrap()), thinned);
+        assert_eq!(lod::vertices(l.thinned_cache(12_000.0).get(0).unwrap()), thinned);
         // Zoomed in past its vertex spacing, every vertex draws.
-        assert_eq!(lod::vertices(l.thinned_in(&flat, "mercator", 0.001)[0].as_ref().unwrap()), full);
+        assert_eq!(lod::vertices(l.thinned_in(&flat, "mercator", 0.001).get(0).unwrap()), full);
         // Its extents are cached row for row, and a clone shares the caches.
         assert_eq!(l.projected_extents().len(), 1);
         let copy = l.clone();
-        assert_eq!(copy.projected_cache().as_ptr(), l.projected_cache().as_ptr());
-        assert_eq!(copy.thinned_cache(12_000.0).as_ptr(), l.thinned_cache(12_000.0).as_ptr());
+        assert_eq!(copy.projected_cache().copies().map(<[_]>::as_ptr), l.projected_cache().copies().map(<[_]>::as_ptr));
+        assert_eq!(copy.thinned_cache(12_000.0).copies().map(<[_]>::as_ptr), l.thinned_cache(12_000.0).copies().map(<[_]>::as_ptr));
         // A change of geometry drops the thinned copies with the projection.
         l.touch_geometry();
         l.projected();
-        assert_eq!(l.thinned_cache(12_000.0).as_ptr(), l.projected_cache().as_ptr());
+        assert_eq!(l.thinned_cache(12_000.0).copies().map(<[_]>::as_ptr), l.projected_cache().copies().map(<[_]>::as_ptr));
     }
 
     #[test]
@@ -4221,14 +5545,14 @@ mod tests {
         let flat = projection::Flat::Mercator;
         let mut l = long_line(lod::THIN_ABOVE + 1000);
         l.projected();
-        assert_eq!(l.thinned_in(&flat, "mercator", 1.0).as_ptr(), l.projected_cache().as_ptr());
+        assert_eq!(l.thinned_in(&flat, "mercator", 1.0).copies().map(<[_]>::as_ptr), l.projected_cache().copies().map(<[_]>::as_ptr));
         // Nor for points, however many.
         let mut d = Dataset::new("pts", GeometryType::Point, vec![]);
         let pts = (0..lod::THIN_ABOVE + 10).map(|i| Coord::new(i as f64 * 1e-6, 0.0)).collect();
         d.push(Some(Geometry::MultiPoint(pts)), vec![]);
         let mut p = Layer::new(2, d);
         p.projected();
-        assert_eq!(p.thinned_in(&flat, "mercator", 1e6).as_ptr(), p.projected_cache().as_ptr());
+        assert_eq!(p.thinned_in(&flat, "mercator", 1e6).copies().map(<[_]>::as_ptr), p.projected_cache().copies().map(<[_]>::as_ptr));
     }
 
     #[test]
@@ -4236,7 +5560,7 @@ mod tests {
         let flat = projection::Flat::Mercator;
         let mut l = long_line(1000);
         let full = l.projected().to_vec();
-        assert_eq!(l.thinned_in(&flat, "mercator", 1e6), &full[..]);
+        assert_eq!(l.thinned_in(&flat, "mercator", 1e6), full[..]);
     }
 
     #[test]
@@ -4286,6 +5610,37 @@ mod tests {
     }
 
     #[test]
+    fn draw_order_puts_a_higher_priority_on_top_with_its_tile_layers() {
+        let mut m = Map::new("Map");
+        let below = m.add_dataset(points());
+        let above = m.add_dataset(points());
+        let url = "https://a.tile.example.com/{z}/{x}/{y}.png";
+        let mut over = tiles::TileLayer::new("Over", tiles::TileKind::Raster, url);
+        over.over = Some(below);
+        m.tiles.push(over);
+        m.tiles.push(tiles::TileLayer::new("Under", tiles::TileKind::Raster, url));
+        let (b, a) = (m.layer_index(below).unwrap(), m.layer_index(above).unwrap());
+        // Equal priorities: the stack's order.
+        assert_eq!(m.draw_order(), vec![Drawn::Layer(a), Drawn::Tile(0), Drawn::Layer(b), Drawn::Tile(1)]);
+        assert_eq!(m.draw_order(), m.stack());
+        // A higher depth priority draws on top whatever the order, its tile layer over it, and
+        // those under all the layers stay last.
+        if let Some(l) = m.layers.iter_mut().find(|l| l.id == below) {
+            l.priority = 1;
+        }
+        assert_eq!(m.draw_order(), vec![Drawn::Tile(0), Drawn::Layer(b), Drawn::Layer(a), Drawn::Tile(1)]);
+        assert_eq!(m.tiles_in_draw_order(), [0, 1]);
+        // A tile layer over the layer drawn on top comes first, whatever its index.
+        m.tiles.swap(0, 1);
+        assert_eq!(m.tiles_in_draw_order(), [1, 0]);
+        m.tiles.swap(0, 1);
+        if let Some(l) = m.layers.iter_mut().find(|l| l.id == above) {
+            l.priority = -5;
+        }
+        assert_eq!(m.draw_order(), vec![Drawn::Tile(0), Drawn::Layer(b), Drawn::Layer(a), Drawn::Tile(1)]);
+    }
+
+    #[test]
     fn hits_at_skips_features_display_filters_hide() {
         let mut m = Map::new("Map");
         let mut d = points();
@@ -4299,6 +5654,160 @@ mod tests {
         // A filter that doesn't apply at this scale hides nothing.
         m.layers[0].display_filters = vec![filter(Some(1e5))];
         assert_eq!(m.hits_at(p, 1000.0, 1e6, |_| true, false, 100), vec![(id, 2), (id, 0)]);
+    }
+
+    /// A repeatable pseudo-random sequence in 0..1.
+    fn sequence(mut seed: u64) -> impl FnMut() -> f64 {
+        move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 11) as f64 / (1u64 << 53) as f64
+        }
+    }
+
+    /// Features of every kind over a few degrees, some without a shape: polygons with a hole and
+    /// of several parts, lines of several parts, a line of one place and shapes without any.
+    fn shapes_of_every_kind(next: &mut impl FnMut() -> f64, n: usize) -> Dataset {
+        let mut d = Dataset::new("shapes", GeometryType::Polygon, vec![Field::new("n", FieldType::Integer)]);
+        for i in 0..n {
+            let at = Coord::new(next() * 4.0 - 52.0, next() * 4.0 - 22.0);
+            let mut path = |by: f64, n: usize| -> Vec<Coord> {
+                (0..n).map(|_| Coord::new(at.x + (next() - 0.5) * by, at.y + (next() - 0.5) * by)).collect()
+            };
+            let square = |r: f64| -> Vec<Coord> {
+                [(-r, -r), (r, -r), (r, r), (-r, r), (-r, -r)].iter().map(|(x, y)| Coord::new(at.x + x, at.y + y)).collect()
+            };
+            let g = match i % 9 {
+                0 => Some(Geometry::Point(at)),
+                1 => Some(Geometry::MultiPoint(path(0.5, 4))),
+                2 => Some(Geometry::Line(vec![path(0.6, 5), path(0.6, 3)])),
+                3 => Some(Geometry::Line(vec![vec![at]])),
+                4 => Some(Geometry::Polygon(vec![vec![square(0.3), square(0.2)]])),
+                5 => Some(Geometry::Polygon(vec![vec![path(0.4, 6)], vec![path(0.4, 4), path(0.1, 4)]])),
+                6 => Some(Geometry::Polygon(vec![vec![square(0.1)]])),
+                7 => Some(if i % 2 == 0 { Geometry::MultiPoint(vec![]) } else { Geometry::Polygon(vec![vec![vec![]]]) }),
+                _ => None,
+            };
+            d.push(g, vec![Value::Int(i as i64)]);
+        }
+        d
+    }
+
+    /// What a click and a box find is what a search of every drawn shape finds, whatever the
+    /// kind, at the very limit of the tolerance and beside it too.
+    fn assert_finds_what_every_shape_gives(m: &mut Map, next: &mut impl FnMut() -> f64) {
+        let scale = 1e6;
+        let id = m.layers[0].id;
+        let (flat, key) = (m.flat(), m.projection.code());
+        let shapes = m.layers[0].projected_in(&flat, &key).to_vec();
+        let drawn = m.layers[0].drawn_rows(scale);
+        let places: Vec<Coord> = {
+            let mut v = Vec::new();
+            shapes.iter().flatten().for_each(|g| g.for_each_coord(|c| v.push(c)));
+            v
+        };
+        let (mut found, mut boxed) = (0, 0);
+        let mut check = |p: Coord, tol: f64| {
+            let every: Vec<(u32, usize)> = (0..shapes.len())
+                .rev()
+                .filter(|r| drawn[*r] && shapes[*r].as_ref().is_some_and(|g| g.hit(p, tol)))
+                .map(|r| (id, r))
+                .collect();
+            found += every.len();
+            assert_eq!(m.hits_at(p, tol, scale, |_| true, false, usize::MAX), every, "{p:?} within {tol}");
+        };
+        for tol in [0.0, 1e-9, 0.1, 777.7, 20_000.0] {
+            for c in places.iter().copied().filter(|c| c.is_finite()) {
+                check(c, tol);
+                // The limit on each side, and the numbers next to it.
+                for x in [c.x + tol, c.x - tol] {
+                    for x in [x.next_down(), x, x.next_up()] {
+                        check(Coord::new(x, c.y), tol);
+                    }
+                }
+                for y in [c.y + tol, c.y - tol] {
+                    for y in [y.next_down(), y, y.next_up()] {
+                        check(Coord::new(c.x, y), tol);
+                    }
+                }
+            }
+            for _ in 0..200 {
+                check(lonlat_to_merc(Coord::new(next() * 5.0 - 52.5, next() * 5.0 - 22.5)), tol);
+            }
+        }
+        for i in 0..400 {
+            let (a, b) = (places[(next() * places.len() as f64) as usize], places[(next() * places.len() as f64) as usize]);
+            let near = Coord::new(a.x + (next() - 0.5) * 2e4, a.y + (next() - 0.5) * 2e4);
+            // Corners on the shapes' own places (so boxes that only touch), and small boxes beside one.
+            let e = Extent::from_points(a, if i % 2 == 0 { b } else { near });
+            let every: Vec<usize> =
+                (0..shapes.len()).filter(|r| drawn[*r] && shapes[*r].as_ref().is_some_and(|g| g.intersects_extent(&e))).collect();
+            boxed += every.len();
+            let expected = if every.is_empty() { vec![] } else { vec![(id, every)] };
+            assert_eq!(m.hits_in(&e, scale), expected, "{e:?}");
+        }
+        assert!(found > 1000 && boxed > 100, "the fixture hits too little: {found} and {boxed}");
+    }
+
+    #[test]
+    fn clicks_and_boxes_find_what_a_search_of_every_shape_finds() {
+        let mut next = sequence(0x9E37_79B9_7F4A_7C15);
+        for code in ["mercator", "EPSG:31983", "mollweide +lon_0=-90"] {
+            let mut m = Map::new("Map");
+            let id = m.add_dataset(shapes_of_every_kind(&mut next, 54));
+            m.projection = Projection::from_code(code).unwrap();
+            assert_finds_what_every_shape_gives(&mut m, &mut next);
+            // Rows the definition query leaves out.
+            m.layers[0].definition_query = Some("n > 20".into());
+            assert_finds_what_every_shape_gives(&mut m, &mut next);
+            m.layers[0].definition_query = None;
+            // Shapes moved, added and removed: their boxes are those of the new ones.
+            let l = m.layer_mut(id).unwrap();
+            let far = Coord::new(-40.0, -10.0);
+            l.dataset.features.set_geometry(0, Some(Geometry::Point(far)));
+            l.dataset.features.set_geometry(4, None);
+            l.dataset.features.set_geometry(8, Some(Geometry::Line(vec![vec![far, Coord::new(-39.0, -10.0)]])));
+            l.touch_geometry();
+            let at = m.flat().forward(far).unwrap();
+            assert_eq!(m.hits_at(at, 1.0, 1e6, |_| true, false, 10), vec![(id, 8), (id, 0)], "{code}");
+            assert_finds_what_every_shape_gives(&mut m, &mut next);
+        }
+    }
+
+    #[test]
+    fn a_row_without_a_kept_box_is_searched_in_full() {
+        let mut m = Map::new("Map");
+        let mut d = Dataset::new("lines", GeometryType::Polyline, vec![]);
+        let (a, b) = (Coord::new(0.0, 0.0), Coord::new(10.0, 10.0));
+        d.push(Some(Geometry::Line(vec![vec![a, Coord::new(0.0, 10.0)]])), vec![]);
+        d.push(Some(Geometry::Line(vec![vec![b, Coord::new(0.0, 10.0)]])), vec![]);
+        let id = m.add_dataset(d);
+        let (a, b) = (lonlat_to_merc(a), lonlat_to_merc(b));
+        m.layers[0].projected();
+        // Never left like this by drawing or reading; a shape isn't lost to it.
+        m.layers[0].projected_extents = Default::default();
+        assert_eq!(m.hits_at(b, 1.0, 1e6, |_| true, false, 10), vec![(id, 1)]);
+        assert_eq!(m.hits_in(&Extent::from_points(a, b), 1e6), vec![(id, vec![0, 1])]);
+    }
+
+    /// A ring with a place the projection can't show has a gap, through which its inside runs on
+    /// to the left of it ([`Geometry::hit`]): it is hit where its other places are, as drawn.
+    #[test]
+    fn a_shape_with_a_place_not_shown_is_hit_only_by_its_box() {
+        let mut m = Map::new("Map");
+        let mut d = Dataset::new("p", GeometryType::Polygon, vec![]);
+        let ring = [(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0), (f64::NAN, f64::NAN), (0.0, 0.0)];
+        d.push(Some(Geometry::Polygon(vec![vec![ring.iter().map(|(x, y)| Coord::new(*x, *y)).collect()]])), vec![]);
+        // And one with no place at all.
+        d.push(Some(Geometry::Point(Coord::new(f64::NAN, 5.0))), vec![]);
+        let id = m.add_dataset(d);
+        let at = |x: f64, y: f64| lonlat_to_merc(Coord::new(x, y));
+        let outside = at(-50.0, 5.0);
+        assert!(m.layers[0].projected().get(0).unwrap().hit(outside, 1000.0), "the gap lets the inside out");
+        assert_eq!(m.hits_at(outside, 1000.0, 1e6, |_| true, false, 10), vec![]);
+        assert_eq!(m.hits_at(at(5.0, 5.0), 1000.0, 1e6, |_| true, false, 10), vec![(id, 0)]);
+        assert_eq!(m.hits_at(at(10.0, 5.0), 1000.0, 1e6, |_| true, false, 10), vec![(id, 0)]);
     }
 
     #[test]
@@ -4347,9 +5856,9 @@ mod tests {
     }
 
     /// A layer's extents are in longitude/latitude, converted from its dataset's own coordinates
-    /// (`Dataset::coord_crs`). That is longitude/latitude for every dataset today, whatever system
-    /// it records, so this covers the identity: the boxes are its geometry's. Rows past the last
-    /// are left out.
+    /// (`Dataset::coord_crs`). A dataset made in code is in longitude/latitude, whatever system it
+    /// records, so this covers the identity: the boxes are its geometry's. Rows past the last are
+    /// left out.
     #[test]
     fn a_layers_extents_are_identity_converted_to_lonlat() {
         let mut m = Map::new("Map");

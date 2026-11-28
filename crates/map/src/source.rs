@@ -14,11 +14,18 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
+use crate::projection::Flat;
 use rustgis_data::source::{Batch, FeatureSource, Request, SourceInfo};
-use rustgis_geom::Extent;
+use rustgis_geom::{Coord, Extent};
 use serde::{Deserialize, Serialize};
 
+mod drawn_index;
+#[cfg(test)]
+mod own_tests;
 mod render_lod;
+mod render_view;
+pub use drawn_index::{DrawnBoxes, PACKING_BYTES};
+pub use render_view::KEPT_VIEW_BYTES;
 mod window;
 pub(crate) use window::Query;
 
@@ -39,6 +46,31 @@ pub const REPAIR_SOURCE: &str = "if the file was moved or deleted, restore it or
 
 const RECONNECT_REQUIRED: &str = "this database source came from a peer; reconnect explicitly before reading it";
 
+/// The kinds of read note one opening of a source says at most ([`SourceLayer::saw_read_notes`]).
+const READ_NOTE_KINDS: usize = 32;
+
+/// A read note's kind: its text with each count as `#`, so the same note with another count (a view
+/// read of another sample) is the same kind. A count is a number that starts the note or a clause
+/// (after `: `, `, `, `; ` or `(`) and is followed by a space, as notes put their counts ("3 of the
+/// shapes read …", "so far, 2 values …"). Any other number (an EPSG code, a column's place, a
+/// count written mid-clause) is kept, so notes that differ in it are kinds of their own.
+fn note_kind(note: &str) -> String {
+    let mut kind = String::with_capacity(note.len());
+    let mut rest = note;
+    while let Some(start) = rest.find(|c: char| c.is_ascii_digit()) {
+        let (before, from) = rest.split_at(start);
+        let len = from.find(|c: char| !c.is_ascii_digit()).unwrap_or(from.len());
+        let (digits, after) = from.split_at(len);
+        // A run of digits is whole, so only the note's first can have nothing before it.
+        let opens = (kind.is_empty() && before.is_empty()) || [": ", ", ", "; ", "("].iter().any(|p| before.ends_with(p));
+        kind.push_str(before);
+        kind.push_str(if opens && after.starts_with(' ') { "#" } else { digits });
+        rest = after;
+    }
+    kind.push_str(rest);
+    kind
+}
+
 /// Ambiguous polygon areas among decoded features, including rows an area query could not keep.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct AmbiguousAreas {
@@ -49,8 +81,27 @@ pub struct AmbiguousAreas {
 impl AmbiguousAreas {
     /// Count each affected feature once and all of its ambiguous rings.
     pub fn from_features(features: &[rustgis_data::Feature]) -> Self {
+        Self::from_geometries(features.iter().filter_map(|feature| feature.geometry.as_ref()))
+    }
+
+    /// [`AmbiguousAreas::from_features`] of features given in `crs`, read in longitude/latitude
+    /// (a place that can't be given there is left out of its ring).
+    pub fn from_features_in(features: &[rustgis_data::Feature], crs: rustgis_data::raster::Crs) -> Self {
+        if crs == rustgis_data::raster::Crs::LonLat {
+            return Self::from_features(features);
+        }
+        let Ok(to) = crs.to(rustgis_data::raster::Crs::LonLat) else { return Self::default() };
+        // One converted geometry at a time, not a copy of the layer.
         let mut counts = Self::default();
-        for geometry in features.iter().filter_map(|feature| feature.geometry.as_ref()) {
+        for g in features.iter().filter_map(|f| f.geometry.as_ref()) {
+            counts.include(Self::from_geometries(std::iter::once(&to.geometry(g))));
+        }
+        counts
+    }
+
+    fn from_geometries<'a>(geometries: impl Iterator<Item = &'a rustgis_data::Geometry>) -> Self {
+        let mut counts = Self::default();
+        for geometry in geometries {
             let rings = geometry.ambiguous_area_rings();
             if rings > 0 {
                 counts.rings = counts.rings.saturating_add(rings);
@@ -94,28 +145,52 @@ pub struct SourceLayer {
     conversion_fallback: Option<String>,
     /// Losses from a conversion actually performed while opening, consumed once by its caller.
     #[serde(skip)]
-    conversion_notes_unsaid: Vec<String>,
+    conversion_notes_unsaid: rustgis_data::loss::Notes,
     /// Values in date fields a view read found weren't dates ([`Batch::unread_dates`]), until
     /// said by [`SourceLayer::take_unread_dates`]; once said, later reads aren't counted again.
+    /// Kept for each window read ([`Tally`]): a window read again replaces its counts.
     #[serde(skip)]
-    unread_dates: Option<Vec<usize>>,
+    unread_dates: Tally,
     /// Date-times a view read rounded to the microsecond ([`Batch::rounded_dates`]), likewise.
     #[serde(skip)]
-    rounded_dates: Option<Vec<usize>>,
+    rounded_dates: Tally,
     #[serde(skip)]
     unread_dates_said: bool,
     #[serde(skip)]
     rounded_dates_said: bool,
     /// Text values `<Null>` a view read read as null ([`Batch::null_text`]), likewise.
     #[serde(skip)]
-    null_text: Option<Vec<usize>>,
+    null_text: Tally,
     #[serde(skip)]
     null_text_said: bool,
+    /// Text values a view read found weren't UTF-8 ([`Batch::not_utf8`]), likewise.
+    #[serde(skip)]
+    not_utf8: Tally,
+    /// The encoding `not_utf8` counts were read in, taken when they were kept: the source may be
+    /// opened again before they are said.
+    #[serde(skip)]
+    not_utf8_in: Option<&'static str>,
+    #[serde(skip)]
+    not_utf8_said: bool,
+    /// What else view reads lost or assumed ([`Batch::notes`]), until said by
+    /// [`SourceLayer::take_read_notes`].
+    #[serde(skip)]
+    read_notes: rustgis_data::loss::Notes,
+    /// The kinds of note view reads of this opening have given ([`note_kind`]): each is said once,
+    /// with the count of the read that first gave it, not again on each redraw.
+    #[serde(skip)]
+    read_note_kinds: Vec<String>,
     #[serde(skip)]
     window: Option<Window>,
     /// Whole-source thinning decisions shared by render snapshots, independent of view rows.
     #[serde(skip)]
     render_lod: Arc<Mutex<render_lod::Decisions>>,
+    /// The last view's rows and drawn geometry, shared by render snapshots ([`render_view`]).
+    #[serde(skip)]
+    render_view: Arc<Mutex<render_view::KeptView>>,
+    /// The features indexed by their boxes as drawn, shared by render snapshots ([`drawn_index`]).
+    #[serde(skip)]
+    render_drawn: Arc<Mutex<drawn_index::DrawnIndex>>,
     #[serde(skip)]
     pending: Option<Arc<Pending>>,
     /// Projection used for this disposable window's geometry cache.
@@ -151,6 +226,10 @@ pub struct SourceLayer {
     /// Why the source couldn't be opened or read.
     #[serde(skip)]
     pub error: Option<String>,
+    /// A header incompatible with the saved fields must not reach the direct renderer.
+    /// Unlike transient read/render errors, this needs schema reconciliation before retry.
+    #[serde(skip)]
+    pub(crate) schema_refused: bool,
     /// Last read failure reported by the session, independent of disposable render copies.
     #[serde(skip)]
     error_said: Option<String>,
@@ -642,11 +721,15 @@ pub struct Window {
     pub kept: usize,
     /// The read kept the definition query's matches: `matched` counts them.
     pub filtered: bool,
+    /// The same box in map units, when it was read in the map's own system, which is the
+    /// source's ([`SourceLayer::wanted_in`]): a later view is tested against it there.
+    pub own: Option<Extent>,
 }
 
 /// A read in flight.
 struct Pending {
     extent: Extent,
+    own: Option<Extent>,
     result: Mutex<Option<Result<(Batch, window::Cache), String>>>,
     still: Option<rustgis_data::source::remote::Still>,
 }
@@ -708,6 +791,77 @@ pub(crate) fn another_frame() {
     }
 }
 
+/// How many windows a [`Tally`] keeps apart.
+const WINDOWS_COUNTED: usize = 64;
+
+/// Which read a batch's counts are of ([`SourceLayer::saw_unread_dates`]): its window's
+/// longitude/latitude extent and, for one read in map units, its box there. Two windows in map
+/// units can share a longitude/latitude extent (both read by the view's where the map can't take
+/// their boxes back), so the box tells them apart.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WindowKey {
+    extent: Extent,
+    own: Option<Extent>,
+}
+
+impl From<&Extent> for WindowKey {
+    fn from(extent: &Extent) -> Self {
+        WindowKey { extent: *extent, own: None }
+    }
+}
+
+impl From<&Window> for WindowKey {
+    fn from(w: &Window) -> Self {
+        WindowKey { extent: w.extent, own: w.own }
+    }
+}
+
+/// What view reads found, counted for each field by its position, kept for each window read: a
+/// window read again replaces its counts instead of adding to them.
+#[derive(Clone, Default)]
+struct Tally {
+    windows: Vec<(WindowKey, Vec<usize>)>,
+    /// Counts of windows past [`WINDOWS_COUNTED`], added up as they come.
+    // ponytail: past 64 windows between two notice passes a window read again adds up as before;
+    // keep rows' identity in `Batch` to count exactly.
+    rest: Vec<usize>,
+}
+
+impl Tally {
+    fn saw(&mut self, window: impl Into<WindowKey>, counts: &[usize]) {
+        let window = window.into();
+        let at = self.windows.iter().position(|(w, _)| *w == window);
+        if counts.iter().all(|n| *n == 0) {
+            if let Some(at) = at {
+                self.windows.remove(at);
+            }
+        } else if let Some((_, kept)) = at.and_then(|at| self.windows.get_mut(at)) {
+            *kept = counts.to_vec();
+        } else if self.windows.len() < WINDOWS_COUNTED {
+            self.windows.push((window, counts.to_vec()));
+        } else {
+            rustgis_data::source::add_unread_dates(&mut self.rest, counts);
+        }
+    }
+
+    /// Nothing is pending.
+    fn is_empty(&self) -> bool {
+        self.windows.is_empty() && self.rest.iter().all(|n| *n == 0)
+    }
+
+    /// The counts of every window added up, or `None` when nothing is pending.
+    fn total(&self) -> Option<Vec<usize>> {
+        if self.is_empty() {
+            return None;
+        }
+        let mut all = self.rest.clone();
+        for (_, counts) in &self.windows {
+            rustgis_data::source::add_unread_dates(&mut all, counts);
+        }
+        Some(all)
+    }
+}
+
 /// What [`SourceLayer::poll`] found.
 pub enum Polled {
     /// Nothing new.
@@ -715,12 +869,70 @@ pub enum Polled {
     /// A read is still running.
     Waiting,
     /// A read finished: install its features.
-    Done(Window, Batch),
+    Done(Window, Box<Batch>),
     /// A read failed.
     Failed(String),
 }
 
 impl SourceLayer {
+    /// Whether saving this source serializes a [`rustgis_data::raster::Crs`] requiring `crs-wkt`.
+    /// Exhaustively destructured so any new `Crs`-bearing field forces an explicit decision.
+    pub fn needs_wkt(&self) -> bool {
+        let Self {
+            path: _,
+            file_name: _,
+            table: _,
+            shapefile_crs,
+            embedded: _,
+            handle: _,
+            conversion_info: _,
+            conversion_fallback: _,
+            conversion_notes_unsaid: _,
+            unread_dates: _,
+            rounded_dates: _,
+            unread_dates_said: _,
+            rounded_dates_said: _,
+            null_text: _,
+            null_text_said: _,
+            not_utf8: _,
+            not_utf8_in: _,
+            not_utf8_said: _,
+            read_notes: _,
+            read_note_kinds: _,
+            window: _,
+            render_lod: _,
+            render_view: _,
+            render_drawn: _,
+            pending: _,
+            projection: _,
+            ready_cache: _,
+            byte_budget: _,
+            estimated_row_bytes: _,
+            full_read: _,
+            saved_selection: _,
+            grids: _,
+            window_fields: _,
+            query: _,
+            opening: _,
+            error: _,
+            schema_refused: _,
+            error_said: _,
+            login: _,
+            reconnect_required: _,
+            limit: _,
+            reads: _,
+            display_read_said: _,
+            area_counts: _,
+            area_features: _,
+            gdal: _,
+            duckdb: _,
+            postgis: _,
+            mysql: _,
+            sqlserver: _,
+        } = self;
+        shapefile_crs.is_some_and(rustgis_data::raster::Crs::needs_wkt)
+    }
+
     /// Counts for the installed read, or `None` if its features have since been changed.
     pub fn unavailable_areas(&self, features: &rustgis_data::Features) -> Option<AmbiguousAreas> {
         self.area_features.as_ref().filter(|key| Weak::ptr_eq(key, &features.allocation_key())).map(|_| self.area_counts)
@@ -729,21 +941,25 @@ impl SourceLayer {
     /// [`SourceLayer::take_unread_dates`] says it. Once said, later reads aren't counted: they
     /// read the same features again, and the notice says Load All Features counts them all.
     /// Each kind is counted until its own notice is said, so saying one doesn't silence the other.
-    pub fn saw_unread_dates(&mut self, unread: &[usize], rounded: &[usize]) {
-        if !self.unread_dates_said && unread.iter().any(|n| *n > 0) {
-            rustgis_data::source::add_unread_dates(self.unread_dates.get_or_insert_with(Vec::new), unread);
+    /// `window` is what the batch was read for ([`WindowKey`]: its extent, and its box in map
+    /// units): reading it again replaces its counts, so the same rows aren't counted twice. Two different windows that overlap still count the rows
+    /// they share twice; the notice says "so far" and Load All Features counts them all.
+    pub fn saw_unread_dates(&mut self, window: impl Into<WindowKey>, unread: &[usize], rounded: &[usize]) {
+        let window = window.into();
+        if !self.unread_dates_said {
+            self.unread_dates.saw(window, unread);
         }
-        if !self.rounded_dates_said && rounded.iter().any(|n| *n > 0) {
-            rustgis_data::source::add_unread_dates(self.rounded_dates.get_or_insert_with(Vec::new), rounded);
+        if !self.rounded_dates_said {
+            self.rounded_dates.saw(window, rounded);
         }
     }
 
     /// What view reads found of values in date fields that weren't dates
     /// ([`rustgis_data::source::unread_dates_note`]) and of date-times rounded to the microsecond
     /// ([`rustgis_data::source::rounded_dates_note`]), once for the source.
-    pub fn take_unread_dates(&mut self) -> (Option<String>, Option<String>) {
+    pub fn take_unread_dates(&mut self) -> (Option<rustgis_data::loss::Note>, Option<rustgis_data::loss::Note>) {
         let Some(fields) = self.info().map(|i| i.fields.clone()) else { return (None, None) };
-        let (unread, rounded) = (self.unread_dates.take(), self.rounded_dates.take());
+        let (unread, rounded) = (std::mem::take(&mut self.unread_dates).total(), std::mem::take(&mut self.rounded_dates).total());
         if unread.is_none() && rounded.is_none() {
             return (None, None);
         }
@@ -757,19 +973,107 @@ impl SourceLayer {
 
     /// Keeps what view reads found of text values `<Null>` read as null, until
     /// [`SourceLayer::take_null_text`] says it, as [`SourceLayer::saw_unread_dates`] does for dates.
-    pub fn saw_null_text(&mut self, counts: &[usize]) {
-        if !self.null_text_said && counts.iter().any(|n| *n > 0) {
-            rustgis_data::source::add_unread_dates(self.null_text.get_or_insert_with(Vec::new), counts);
+    pub fn saw_null_text(&mut self, window: impl Into<WindowKey>, counts: &[usize]) {
+        if !self.null_text_said {
+            self.null_text.saw(window, counts);
         }
     }
 
     /// What view reads found of text values `<Null>` read as null
     /// ([`rustgis_data::source::null_text_note`]), once for the source.
-    pub fn take_null_text(&mut self) -> Option<String> {
+    pub fn take_null_text(&mut self) -> Option<rustgis_data::loss::Note> {
         let fields = self.info().map(|i| i.fields.clone())?;
-        let counts = self.null_text.take()?;
+        let counts = std::mem::take(&mut self.null_text).total()?;
         self.null_text_said = true;
         rustgis_data::source::null_text_note(&fields, &counts)
+    }
+
+    /// Keeps what view reads found of text values that aren't UTF-8, until
+    /// [`SourceLayer::take_not_utf8`] says it, as [`SourceLayer::saw_unread_dates`] does for dates.
+    pub fn saw_not_utf8(&mut self, window: impl Into<WindowKey>, counts: &[usize]) {
+        if !self.not_utf8_said {
+            let encoding = self.handle.as_ref().map_or("UTF-8", |h| h.text_encoding());
+            // Counts of another encoding are of another opening's text: they aren't added to these.
+            if self.not_utf8_in != Some(encoding) {
+                self.not_utf8 = Tally::default();
+            }
+            self.not_utf8_in = Some(encoding);
+            self.not_utf8.saw(window, counts);
+        }
+    }
+
+    /// What view reads found of text values that aren't UTF-8
+    /// ([`rustgis_data::source::not_utf8_note`]), once for the source.
+    pub fn take_not_utf8(&mut self) -> Option<rustgis_data::loss::Note> {
+        // Checked first: this runs every frame for each layer with a source, and most have nothing pending.
+        if self.not_utf8.is_empty() {
+            return None;
+        }
+        let fields = self.info().map(|i| i.fields.clone())?;
+        let counts = std::mem::take(&mut self.not_utf8).total()?;
+        self.not_utf8_said = true;
+        rustgis_data::source::not_utf8_note(&fields, &counts, self.not_utf8_in.take().unwrap_or("UTF-8"))
+    }
+
+    /// Keeps what view reads said they lost or assumed ([`Batch::notes`]) until
+    /// [`SourceLayer::take_read_notes`] says it: each kind of note once for the opening, as the
+    /// next redraw reads the same features again. Two notes are one kind when they differ only in
+    /// their counts ([`note_kind`]: a number starting the note or a clause, before a space); notes
+    /// that differ in any other number or word are kinds of their own. Past [`READ_NOTE_KINDS`]
+    /// kinds, one last note says there are more.
+    pub fn saw_read_notes(&mut self, notes: &[rustgis_data::loss::Note]) {
+        for note in notes.iter().filter(|n| !n.text.trim().is_empty()) {
+            // A kind is its wording without its counts, and its loss code: a coded note isn't
+            // folded into a plain one that reads the same.
+            let kind = match note.loss {
+                Some(code) => format!("{}\u{1f}{}", note_kind(&note.text), code.spec().id),
+                None => note_kind(&note.text),
+            };
+            if self.read_note_kinds.contains(&kind) {
+                continue;
+            }
+            if self.read_note_kinds.len() >= READ_NOTE_KINDS {
+                if !self.read_note_kinds.iter().any(String::is_empty) {
+                    // The empty kind marks the overflow note said: no note kept has an empty kind.
+                    self.read_note_kinds.push(String::new());
+                    self.read_notes.push(format!(
+                        "reading it for the map gave more than {READ_NOTE_KINDS} kinds of note; Load All Features lists them all"
+                    ));
+                }
+                return;
+            }
+            self.read_note_kinds.push(kind);
+            self.read_notes.push(note.clone());
+        }
+    }
+
+    /// What view reads said they lost or assumed ([`Batch::notes`]) and haven't said yet, each
+    /// kind once for the opening ([`SourceLayer::saw_read_notes`]).
+    pub fn take_read_notes(&mut self) -> rustgis_data::loss::Notes {
+        std::mem::take(&mut self.read_notes)
+    }
+
+    /// Forgets which read notes were said, so the next view read says them again: the source was
+    /// opened anew or its file written.
+    pub fn forget_read_notes(&mut self) {
+        self.read_notes.clear();
+        self.read_note_kinds.clear();
+    }
+
+    /// For an undo snapshot: drops the notes not yet said, which the live layer says, and keeps
+    /// the kinds, so a snapshot of another opening restored later doesn't say them again.
+    pub fn hold_read_notes(&mut self) {
+        self.read_notes.clear();
+    }
+
+    /// After undo, redo or a rollback restores this layer: the same opening as `live` (the layer
+    /// it replaces) keeps what `live` has said and has still to say, as restoring the project
+    /// doesn't read the source again. Another opening keeps its own.
+    pub fn keep_read_notes(&mut self, live: &SourceLayer) {
+        if self.same_opening(live) {
+            self.read_notes.clone_from(&live.read_notes);
+            self.read_note_kinds.clone_from(&live.read_note_kinds);
+        }
     }
 
     /// Whether another installed window needs its retained display expressions checked.
@@ -807,6 +1111,7 @@ impl SourceLayer {
 
     /// Clears a recovered failure and its notice marker, even between notice passes.
     pub fn clear_error(&mut self) {
+        self.schema_refused = false;
         self.error = None;
         self.error_said = None;
     }
@@ -824,12 +1129,13 @@ impl SourceLayer {
 
     /// Opens a replacement with fresh handles, windows, caches and selection.
     pub fn relinked(&self, path: &str, table: Option<&str>) -> Result<SourceLayer, String> {
+        use rustgis_data::loss::{Counted, Finder, Note, Tally};
         if self.embedded.is_some() || self.postgis.is_some() || self.mysql.is_some() || self.sqlserver.is_some() {
             return Err("the layer reads a database or data kept in the project: there's no file to repair".into());
         }
         let mut new =
             SourceLayer { shapefile_crs: self.shapefile_crs, limit: self.limit, byte_budget: self.byte_budget, ..Default::default() };
-        let mut conversion_notes = Vec::new();
+        let mut conversion_notes = rustgis_data::loss::Notes::new();
         let declared_empty;
         let conversion_zm_dropped;
         if let Some(g) = &self.gdal {
@@ -875,12 +1181,23 @@ impl SourceLayer {
                     .map_err(|e| format!("{path}: {e}"))?;
                 let out = fresh.output;
                 if out.skipped > 0 {
-                    conversion_notes.push(format!("DuckDB: {} rows without a geometry were left out", out.skipped));
+                    // A row is a feature: one without geometry isn't added, and its values go with it.
+                    conversion_notes.push(Note::tallied(
+                        Some(rustgis_data::loss::LossCode::DroppedFeature),
+                        Tally::new(Finder::Duckdb, Counted::RowsWithoutGeometry, Some(out.skipped)),
+                    ));
                 }
                 if out.other_family > 0 {
-                    conversion_notes.push(format!("DuckDB: {} rows of another geometry type were left out", out.other_family));
+                    conversion_notes
+                        .push(Note::tallied(None, Tally::new(Finder::Duckdb, Counted::OtherGeometryType, Some(out.other_family))));
                 }
                 let part = out.parts.first().ok_or_else(|| format!("{path}: the table returns no {}", d.family.label()))?;
+                if part.zm_dropped > 0 {
+                    conversion_notes.push(
+                        Note::loss(rustgis_data::loss::LossCode::DroppedZm, rustgis_data::zm_note(Some(part.zm_dropped)))
+                            .with_tally(Tally::new(Finder::Duckdb, Counted::ZmDropped, Some(part.zm_dropped))),
+                    );
+                }
                 declared_empty = part.count == 0;
                 new.path = Some(part.path.display().to_string());
                 let handle = rustgis_data::source::parquet::ParquetSource::open_converted_path(
@@ -891,7 +1208,7 @@ impl SourceLayer {
                 )
                 .map_err(|e| format!("{path}: {e}"))?;
                 new.handle = Some(Arc::new(handle));
-                conversion_zm_dropped = false;
+                conversion_zm_dropped = part.zm_dropped > 0;
                 new.duckdb = Some(d);
             }
         } else {
@@ -928,7 +1245,7 @@ impl SourceLayer {
         // Opening a header alone doesn't establish that its payload is readable. Probe the
         // candidate, never the live source, before the caller commits the replacement.
         let handle = new.handle.as_deref().ok_or_else(|| named("the replacement source didn't open"))?;
-        let probe = handle.read(&Request { extent: None, limit: 1 }).map_err(|e| named(&e.to_string()))?;
+        let probe = handle.read(&Request { extent: None, limit: 1, own: None }).map_err(|e| named(&e.to_string()))?;
         if probe.features.is_empty() && probe.skipped > 0 {
             return Err(named(&format!(
                 "no readable features found while checking the replacement ({} rows could not be read)",
@@ -936,7 +1253,8 @@ impl SourceLayer {
             )));
         }
         if probe.skipped > 0 {
-            conversion_notes.push(format!("{} rows could not be read while checking the replacement", probe.skipped));
+            // A probe of one feature: the reads that follow count these rows as they say them.
+            conversion_notes.push(Note::tallied(None, Tally::new(Finder::Rustgis, Counted::UnreadableRows, probe.skipped.try_into().ok())));
         }
         if let Some(info) = new.info() {
             let mut info = info.clone();
@@ -962,14 +1280,44 @@ impl SourceLayer {
         Ok(new)
     }
 
+    /// The system its features are given in ([`FeatureSource::coord_crs`]): the file's own for a
+    /// file read in place; longitude/latitude until it is open.
+    pub fn coord_crs(&self) -> rustgis_data::raster::Crs {
+        self.handle.as_ref().map_or(rustgis_data::raster::Crs::LonLat, |h| h.coord_crs())
+    }
+
+    /// A numeric field's range across the whole source, when it states one ([`FeatureSource::field_range`]);
+    /// `None` while the source isn't open (before a project's reopen finishes, say).
+    pub fn field_range(&self, field: &str) -> Option<(f64, f64)> {
+        self.handle.as_ref()?.field_range(field)
+    }
+
+    /// Its source's number of features, when known exactly: a database's can be an estimate.
+    pub fn exact_count(&self) -> Option<u64> {
+        let database = self.postgis.is_some() || self.mysql.is_some() || self.sqlserver.is_some();
+        self.info().filter(|_| !database)?.count
+    }
+
+    /// Whether its source tests its features against a box in its own system
+    /// ([`FeatureSource::reads_own_box`]); no until it is open.
+    pub fn reads_own_box(&self) -> bool {
+        self.handle.as_ref().is_some_and(|h| h.reads_own_box())
+    }
+
     /// A source that can be read whole a chunk at a time, for an export.
     pub fn visit_source(&self) -> Option<Arc<dyn FeatureSource>> {
         self.handle.as_ref().filter(|h| h.visits_chunks()).cloned()
     }
 
-    /// A source capable of a complete, ordered render traversal.
+    /// A source that can provide all features in an extent a chunk at a time.
+    pub(super) fn visit_extent_source(&self) -> Option<Arc<dyn FeatureSource>> {
+        self.handle.as_ref().filter(|h| h.visits_extent_chunks()).cloned()
+    }
+
+    /// A source capable of a complete, ordered render traversal. An incompatible schema must
+    /// not bypass its refusal. Other read/render errors retain the handle for recovery/retry.
     pub fn chunk_source(&self) -> Option<Arc<dyn FeatureSource>> {
-        self.handle.as_ref().filter(|h| h.streams_chunks()).cloned()
+        self.handle.as_ref().filter(|h| !self.schema_refused && h.streams_chunks()).cloned()
     }
 
     /// Reuses a complete source's thinning decision for a projection and LOD level. Both
@@ -986,6 +1334,115 @@ impl SourceLayer {
         // cache. Recover the guard so later frames can cache successful decisions again.
         let mut cache = self.render_lod.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         cache.get_or_try_insert(handle, projection, level, calculate)
+    }
+
+    /// The chunks a frame drew from the source's last view, with their projected and display
+    /// geometry, when that view was read for a longitude/latitude box holding `near`, drawn for
+    /// `key` (the projection and datum grids, as the renderer names them) and holding at most
+    /// `room` bytes (#1065). They hold rows only: the drawing takes the layer's look from the
+    /// layer, its rows and geometry from them ([`crate::Layer::draw_rows_of`]).
+    pub fn kept_view(&self, key: &str, near: &Extent, room: usize) -> Option<Arc<Vec<crate::Layer>>> {
+        let handle = self.handle.as_ref()?;
+        self.render_view.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(handle, key, near, room)
+    }
+
+    /// Whether a frame at resolution `res` (map units a pixel) should read a view wider than it
+    /// draws, to keep it for the frames after: not after a view as coarse or coarser was too large
+    /// to keep.
+    pub fn view_worth_keeping(&self, key: &str, res: f64) -> bool {
+        let Some(handle) = &self.handle else { return false };
+        self.render_view.lock().unwrap_or_else(std::sync::PoisonError::into_inner).worth_keeping(handle, key, res)
+    }
+
+    /// Keeps the chunks a frame at resolution `res` drew from a view read for `read`, with the
+    /// bytes they hold, in place of the last view kept; `None` says they came to more than may be
+    /// kept.
+    pub fn keep_view(&self, key: &str, read: Extent, res: f64, chunks: Option<(Vec<crate::Layer>, usize)>) {
+        let Some(handle) = &self.handle else { return };
+        self.render_view.lock().unwrap_or_else(std::sync::PoisonError::into_inner).put(handle, key, read, res, chunks);
+    }
+
+    /// Lets the drawn-box index, then the kept view, go when they hold more than `room` bytes
+    /// between them.
+    pub fn trim_kept_view(&self, room: usize) {
+        let mut drawn = self.render_drawn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        drawn.trim(room);
+        let left = room.saturating_sub(drawn.bytes());
+        drop(drawn);
+        self.render_view.lock().unwrap_or_else(std::sync::PoisonError::into_inner).trim(left);
+    }
+
+    /// The source's features indexed by their boxes as drawn for `key` (the projection and datum
+    /// grids, as the renderer names them), when a frame that read them all made one (#2788).
+    pub fn drawn_index(&self, key: &str) -> Option<Arc<DrawnBoxes>> {
+        let handle = self.handle.as_ref()?;
+        self.render_drawn.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(handle, key)
+    }
+
+    /// Whether a frame reading every feature for `key` should gather their drawn boxes to make
+    /// an index: not when one is kept, or was too large to keep.
+    pub fn drawn_index_wanted(&self, key: &str, share: usize) -> bool {
+        let Some(handle) = &self.handle else { return false };
+        self.render_drawn.lock().unwrap_or_else(std::sync::PoisonError::into_inner).wanted(handle, key, share)
+    }
+
+    /// Packs the boxes as drawn (feature id, box) a frame gathered for `key` from a read of every
+    /// feature into an index, off that frame: on a worker on the desktop, as the packing takes
+    /// seconds for millions of features. It is kept when it fits `share` bytes (the source's share
+    /// of the map's view memory beside its interaction rows), the kept view then trimmed to what
+    /// is left; otherwise none is gathered again for `key`. Nothing is packed when an index is
+    /// kept or being packed for `key`; one whose worker can't start is gathered again.
+    pub fn index_drawn_boxes(&self, key: &str, boxes: Vec<(u32, [f32; 4])>, share: usize) {
+        let Some(handle) = self.handle.as_ref() else { return };
+        let lock =
+            |m: &Mutex<drawn_index::DrawnIndex>| m.lock().unwrap_or_else(std::sync::PoisonError::into_inner).begin(handle, key, share);
+        let Some(ticket) = lock(&self.render_drawn) else { return };
+        let (drawn, view) = (Arc::clone(&self.render_drawn), Arc::clone(&self.render_view));
+        let slot = Arc::clone(&drawn);
+        let pack = move || {
+            // Given up once this packing is no longer the one the slot waits for.
+            let replaced = || slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).building_ticket() != Some(ticket);
+            let index = DrawnBoxes::new(boxes, replaced);
+            // The kept view is trimmed to the room the index leaves only when the index is kept.
+            let left = slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).finish(ticket, index, share);
+            if let Some(left) = left {
+                view.lock().unwrap_or_else(std::sync::PoisonError::into_inner).trim(left);
+            }
+        };
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = &drawn;
+            pack();
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if std::thread::Builder::new().name("rustgis-drawn-index".into()).spawn(pack).is_err() {
+            drawn.lock().unwrap_or_else(std::sync::PoisonError::into_inner).finish(ticket, None, share);
+        }
+    }
+
+    /// Keeps no index for `key`: its boxes, `need` bytes, were too large to gather; they are
+    /// gathered again once the source's share has that much room.
+    pub fn refuse_drawn_index(&self, key: &str, need: usize) {
+        let Some(handle) = &self.handle else { return };
+        self.render_drawn.lock().unwrap_or_else(std::sync::PoisonError::into_inner).refuse(handle, key, need);
+    }
+
+    /// Whether an index is being packed for `key` ([`SourceLayer::index_drawn_boxes`]).
+    pub fn drawn_index_building(&self, key: &str) -> bool {
+        let Some(handle) = &self.handle else { return false };
+        self.render_drawn.lock().unwrap_or_else(std::sync::PoisonError::into_inner).building(handle, key)
+    }
+
+    /// The memory the drawn-box index holds.
+    pub fn drawn_index_bytes(&self) -> usize {
+        self.render_drawn.lock().unwrap_or_else(std::sync::PoisonError::into_inner).bytes()
+    }
+
+    /// Puts the kept chunks drawn again, with the geometry drawing made of them, in place of
+    /// `drawn`, the ones [`SourceLayer::kept_view`] gave, while those are still what is kept.
+    pub fn refresh_kept_view(&self, key: &str, drawn: &Arc<Vec<crate::Layer>>, chunks: Vec<crate::Layer>, bytes: usize) {
+        let Some(handle) = &self.handle else { return };
+        self.render_view.lock().unwrap_or_else(std::sync::PoisonError::into_inner).refresh(handle, key, drawn, chunks, bytes);
     }
 
     /// Retained interaction bytes assigned by the map, or the standalone default.
@@ -1244,8 +1701,10 @@ impl SourceLayer {
             let _progress = rustgis_data::progress::install(progress.map(|p| p as Arc<dyn rustgis_data::progress::Probe>));
             let result = rustgis_data::source::remote::with_optional_still(still, || {
                 rustgis_data::progress::check()?;
-                let source = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work))
-                    .unwrap_or_else(|_| Err(rustgis_data::DataError::Format("opening the layer failed unexpectedly".into())))?;
+                let source = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)).unwrap_or_else(|payload| {
+                    let incident = rustgis_data::incident::caught(payload.as_ref());
+                    Err(rustgis_data::DataError::Format(rustgis_data::incident::message("Opening the layer", false, &incident.id)))
+                })?;
                 rustgis_data::progress::check()?;
                 Ok(Arc::from(source))
             });
@@ -1439,19 +1898,29 @@ impl SourceLayer {
     }
 
     /// Takes diagnostics only from a fresh conversion performed by [`Self::open`].
-    pub fn take_conversion_notes(&mut self) -> Vec<String> {
+    pub fn take_conversion_notes(&mut self) -> rustgis_data::loss::Notes {
         std::mem::take(&mut self.conversion_notes_unsaid)
     }
 
     /// Every feature of the source, up to the read limit (a source by its web address fetching
     /// what that needs, on the desktop).
     pub fn read_all(&self) -> Result<(rustgis_data::Dataset, rustgis_data::ReadReport), String> {
+        self.read_all_within(None)
+    }
+
+    /// [`SourceLayer::read_all`], within `limit` when given: the most bytes of features, and the
+    /// error past them ([`rustgis_data::source::materialize_up_to`]).
+    pub(crate) fn read_all_within(&self, limit: Option<(u64, &str)>) -> Result<(rustgis_data::Dataset, rustgis_data::ReadReport), String> {
         let h = self.handle.clone().ok_or("the layer's source isn't open")?;
+        let read = |source: &dyn FeatureSource| match limit {
+            Some((budget, refusal)) => rustgis_data::source::materialize_up_to(source, budget, refusal),
+            None => rustgis_data::source::materialize(source),
+        };
         #[cfg(not(target_arch = "wasm32"))]
         if h.remote().is_some() {
-            return rustgis_data::source::materialize(&rustgis_data::source::Fetching(h)).map_err(|e| e.to_string());
+            return read(&rustgis_data::source::Fetching(h)).map_err(|e| e.to_string());
         }
-        let r = rustgis_data::source::materialize(h.as_ref()).map_err(|e| e.to_string());
+        let r = read(h.as_ref()).map_err(|e| e.to_string());
         match r {
             Err(e) if e.contains(rustgis_data::source::remote::NEED) => {
                 Err("the web app reads a file by its address a view at a time: download it to load it whole".into())
@@ -1497,12 +1966,16 @@ impl SourceLayer {
         self.clear_error();
         self.login = false;
         // A new opening may hold other values: what was said of the last one doesn't hold.
-        self.unread_dates = None;
-        self.rounded_dates = None;
+        self.unread_dates = Tally::default();
+        self.rounded_dates = Tally::default();
         self.unread_dates_said = false;
         self.rounded_dates_said = false;
-        self.null_text = None;
+        self.null_text = Tally::default();
         self.null_text_said = false;
+        self.not_utf8 = Tally::default();
+        self.not_utf8_in = None;
+        self.not_utf8_said = false;
+        self.forget_read_notes();
         self.reset();
         self.open()
     }
@@ -1515,6 +1988,8 @@ impl SourceLayer {
     pub fn detach_read(&mut self) {
         self.pending = None;
         self.render_lod = Default::default();
+        self.render_view = Default::default();
+        self.render_drawn = Default::default();
     }
 
     /// Whether `other` (a copy of this one) reads the same source the same way: the same file and
@@ -1538,6 +2013,8 @@ impl SourceLayer {
     /// Forgets the window, so the next view reads again (after the source changes).
     pub fn reset(&mut self) {
         self.render_lod = Default::default();
+        self.render_view = Default::default();
+        self.render_drawn = Default::default();
         self.reset_window();
     }
 
@@ -1575,21 +2052,48 @@ impl SourceLayer {
         self.saved_selection.clear();
     }
 
-    /// The extent to read for a view (longitude/latitude), or `None` when the window serves it.
-    pub fn wanted(&self, view: &Extent) -> Option<Extent> {
+    /// The extent to read for a view, or `None` when the window serves it. `own` is the view in
+    /// map units with the map's projection, given when the map is in the source's own system: the
+    /// window is then read and kept in map units too, its longitude/latitude extent the place of
+    /// that box there.
+    pub fn wanted_in(&self, view: &Extent, own: Option<(&Flat, Extent)>) -> Option<Wanted> {
         let v = clamp_world(view);
         if v.is_empty() {
             return None;
         }
-        if let Some(w) = &self.window {
-            let all = self.info().map(|i| i.extent).filter(|e| !e.is_empty());
-            // Everything has been read: nothing more to fetch, wherever the view goes.
-            if w.complete && all.is_some_and(|a| contains(&w.extent, &a)) {
+        let own = own.filter(|(_, o)| !o.is_empty() && [o.min_x, o.min_y, o.max_x, o.max_y].iter().all(|n| n.is_finite()));
+        // A view past the world (zoomed out) reads the world, as in longitude/latitude: clamped to
+        // the world's box in map units, or read in longitude/latitude where the map can't place
+        // the world (a system for an area).
+        let whole = contains(&v, &Extent::WORLD_LONLAT);
+        let own = own.and_then(|(flat, o)| {
+            if !whole {
+                return Some((flat, o));
+            }
+            let world = map_around(flat, &Extent::WORLD_LONLAT)?;
+            let clamped =
+                Extent::new(o.min_x.max(world.min_x), o.min_y.max(world.min_y), o.max_x.min(world.max_x), o.max_y.min(world.max_y));
+            (!clamped.is_empty()).then_some((flat, clamped))
+        });
+        let all = self.info().map(|i| i.extent).filter(|e| !e.is_empty());
+        // A window is reused only by a view of the kind it was read for: one read in
+        // longitude/latitude lacks the features a read in map units also keeps (a place past
+        // where longitude/latitude goes), and one read in map units holds less than its
+        // longitude/latitude extent.
+        if let Some(w) = self.window.as_ref().filter(|w| w.own.is_some() == own.is_some()) {
+            // Everything has been read: nothing more to fetch, wherever the view goes. Only in
+            // longitude/latitude, where the source's extent bounds every feature it reads; in map
+            // units a feature with no place in longitude/latitude lies outside that extent.
+            if w.own.is_none() && w.complete && all.is_some_and(|a| contains(&w.extent, &a)) {
                 return None;
             }
             // The window covers the view, and is complete or not much larger (a view zoomed well
             // inside a sampled window reads again, for the detail the sample left out).
-            if contains(&w.extent, &v) && (w.complete || area(&v) * 6.0 > area(&w.extent)) {
+            let (view, read) = match (own, w.own) {
+                (Some((_, o)), Some(read)) => (o, read),
+                _ => (v, w.extent),
+            };
+            if contains(&read, &view) && (w.complete || area(&view) * 6.0 > area(&read)) {
                 return None;
             }
         }
@@ -1599,15 +2103,34 @@ impl SourceLayer {
         if self.pending.is_some() {
             return None;
         }
-        Some(clamp_world(&v.padded(0.5, 0.0)))
+        let lonlat = clamp_world(&v.padded(0.5, 0.0));
+        // In map units, the read's longitude/latitude extent is the place of its box there. Where
+        // the map can't take that box back (a regional system zoomed far out), it is the view's,
+        // as without one; the window is still kept in map units, so the same view doesn't read
+        // again.
+        if let Some((flat, o)) = own {
+            let padded = o.padded(0.5, 0.0);
+            let extent = lonlat_around(flat, &padded).map(|e| clamp_world(&e)).filter(|e| !e.is_empty()).unwrap_or(lonlat);
+            return Some(Wanted { extent, own: Some(padded) });
+        }
+        Some(Wanted { extent: lonlat, own: None })
     }
 
     /// Starts reading an extent: on a background thread unless `block` (or in the browser).
     pub fn start(&mut self, extent: Extent, block: bool) {
+        self.start_wanted(Wanted { extent, own: None }, block);
+    }
+
+    /// Starts reading what [`SourceLayer::wanted_in`] asked for: on a background thread unless
+    /// `block` (or in the browser). A box in map units goes to the source as one in its own
+    /// system ([`Request::own`]).
+    pub fn start_wanted(&mut self, wanted: Wanted, block: bool) {
+        let Wanted { extent, own } = wanted;
         self.ready_cache = None;
         let Some(h) = self.handle.clone() else { return };
         let most = if h.remote().is_some() { REMOTE_VIEW_LIMIT } else { VIEW_LIMIT };
-        let req = Request { extent: Some(extent), limit: if self.limit == 0 { most } else { self.limit } };
+        let own_box = own.map(|o| (h.coord_crs(), o));
+        let req = Request { extent: Some(extent), limit: if self.limit == 0 { most } else { self.limit }, own: own_box };
         let budget = self.budget();
         let projection = self.projection.clone().unwrap_or(crate::Projection::WebMercator);
         let estimate = self.estimated_row_bytes;
@@ -1615,7 +2138,7 @@ impl SourceLayer {
         let fields = self.window_fields;
         let query = self.query.clone();
         let still = rustgis_data::source::remote::current_still();
-        let pending = Arc::new(Pending { extent, result: Mutex::new(None), still: still.clone() });
+        let pending = Arc::new(Pending { extent, own, result: Mutex::new(None), still: still.clone() });
         let p = pending.clone();
         // A source by its web address: the read runs as its bytes land (on the desktop and in
         // the browser alike), fetching what it needs in rounds.
@@ -1625,7 +2148,10 @@ impl SourceLayer {
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     window::read_mode(h2.as_ref(), &req, budget, &projection, estimate, full_read, fields, query.as_ref())
                 }))
-                .unwrap_or_else(|_| Err(rustgis_data::DataError::Format("the read failed unexpectedly".into())))
+                .unwrap_or_else(|payload| {
+                    let incident = rustgis_data::incident::caught(payload.as_ref());
+                    Err(rustgis_data::DataError::Format(rustgis_data::incident::message("The read", false, &incident.id)))
+                })
             });
             rustgis_data::source::remote::drive(
                 file,
@@ -1648,7 +2174,10 @@ impl SourceLayer {
                         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                             window::read_mode(h.as_ref(), &req, budget, &projection, estimate, full_read, fields, query.as_ref())
                         }))
-                        .unwrap_or_else(|_| Err(rustgis_data::DataError::Format("the read failed unexpectedly".into())))
+                        .unwrap_or_else(|payload| {
+                            let incident = rustgis_data::incident::caught(payload.as_ref());
+                            Err(rustgis_data::DataError::Format(rustgis_data::incident::message("The read", false, &incident.id)))
+                        })
                         .map_err(|e| e.to_string())
                     })
                     .and_then(|r| rustgis_data::source::remote::check_still(&still).map(|()| r));
@@ -1676,7 +2205,7 @@ impl SourceLayer {
                 Err(e) => {
                     self.saved_selection.clear();
                     self.error = Some(format!("couldn't start reading the layer: {e}"));
-                    self.window = Some(Window { extent, complete: true, matched: 0, kept: 0, filtered: false });
+                    self.window = Some(Window { extent, complete: true, matched: 0, kept: 0, filtered: false, own });
                 }
             }
             return;
@@ -1698,10 +2227,11 @@ impl SourceLayer {
                     self.estimated_row_bytes = cache.mean_bytes;
                     let filtered = cache.filtered;
                     self.ready_cache = Some(cache);
-                    let w = Window { extent: p.extent, complete: b.complete, matched: b.matched, kept: b.features.len(), filtered };
+                    let w =
+                        Window { extent: p.extent, complete: b.complete, matched: b.matched, kept: b.features.len(), filtered, own: p.own };
                     self.window = Some(w);
                     self.clear_error();
-                    return Polled::Done(w, b);
+                    return Polled::Done(w, Box::new(b));
                 }
                 Some(Err(e)) => {
                     self.pending = None;
@@ -1709,7 +2239,7 @@ impl SourceLayer {
                     self.saved_selection.clear();
                     self.error = Some(e.clone());
                     // Not read again until the view moves past it.
-                    self.window = Some(Window { extent: p.extent, complete: true, matched: 0, kept: 0, filtered: false });
+                    self.window = Some(Window { extent: p.extent, complete: true, matched: 0, kept: 0, filtered: false, own: p.own });
                     return Polled::Failed(e);
                 }
                 None if block && cfg!(not(target_arch = "wasm32")) && start.elapsed() < web_time::Duration::from_secs(60) => {
@@ -1751,6 +2281,50 @@ fn contains(outer: &Extent, inner: &Extent) -> bool {
         && outer.min_y <= inner.min_y
         && outer.max_x >= inner.max_x
         && outer.max_y >= inner.max_y
+}
+
+/// What a view wants read ([`SourceLayer::wanted_in`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Wanted {
+    /// Longitude/latitude.
+    pub extent: Extent,
+    /// The same box in map units, when the map is in the source's own system.
+    pub own: Option<Extent>,
+}
+
+/// Where a box in map units lies in longitude/latitude: its edges taken back, 16 places each,
+/// reaching a pole inside it (a polar system); `None` when the map can't take a place back.
+fn lonlat_around(flat: &Flat, e: &Extent) -> Option<Extent> {
+    let mut out = Extent::EMPTY;
+    const N: usize = 16;
+    for i in 0..=N {
+        let t = i as f64 / N as f64;
+        let (x, y) = (e.min_x + t * e.width(), e.min_y + t * e.height());
+        for c in [Coord::new(x, e.min_y), Coord::new(x, e.max_y), Coord::new(e.min_x, y), Coord::new(e.max_x, y)] {
+            out.expand(flat.inverse(c).filter(|p| p.is_finite())?);
+        }
+    }
+    for pole in [Coord::new(0.0, 90.0), Coord::new(0.0, -90.0)] {
+        if flat.forward(pole).is_some_and(|p| p.is_finite() && e.contains(p)) {
+            out = Extent::new(-180.0, out.min_y.min(pole.y), 180.0, out.max_y.max(pole.y));
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+/// Where a longitude/latitude box lies in map units: its edges taken there, 16 places each;
+/// `None` when the map can't place one of them.
+fn map_around(flat: &Flat, e: &Extent) -> Option<Extent> {
+    let mut out = Extent::EMPTY;
+    const N: usize = 16;
+    for i in 0..=N {
+        let t = i as f64 / N as f64;
+        let (x, y) = (e.min_x + t * e.width(), e.min_y + t * e.height());
+        for c in [Coord::new(x, e.min_y), Coord::new(x, e.max_y), Coord::new(e.min_x, y), Coord::new(e.max_x, y)] {
+            out.expand(flat.forward(c).filter(|p| p.is_finite())?);
+        }
+    }
+    (!out.is_empty()).then_some(out)
 }
 
 fn clamp_world(e: &Extent) -> Extent {
@@ -1802,6 +2376,8 @@ impl SourceLayer {
             handle: _,
             window: _,
             render_lod: _,
+            render_view: _,
+            render_drawn: _,
             pending: _,
             projection: _,
             ready_cache: _,
@@ -1814,6 +2390,7 @@ impl SourceLayer {
             query: _,
             opening: _,
             error: _,
+            schema_refused: _,
             error_said: _,
             login: _,
             reconnect_required: _,
@@ -1831,6 +2408,11 @@ impl SourceLayer {
             rounded_dates_said: _,
             null_text: _,
             null_text_said: _,
+            not_utf8: _,
+            not_utf8_in: _,
+            not_utf8_said: _,
+            read_notes: _,
+            read_note_kinds: _,
             gdal,
             duckdb,
             postgis,
@@ -1902,7 +2484,7 @@ mod tests {
         let handle = rustgis_data::source::open_shared("converted.fgb", bytes.clone(), None).unwrap();
         let mut source = super::SourceLayer::from_bytes("converted.fgb", bytes, None, handle);
         let mut info = source.info().unwrap().clone();
-        info.notes.push("conversion left out 2 source features".into());
+        info.notes.push("conversion left out 2 source features");
         info.zm_dropped = true;
         source.conversion_info = Some(info);
         let mut layer = crate::Layer::new(1, Dataset::new("layer", GeometryType::Point, Vec::new()));
@@ -1970,15 +2552,154 @@ mod tests {
             source.wait_open(std::time::Duration::from_secs(5));
             assert!(source.is_open(), "{:?}", source.error);
             let (first, second): (&[usize], &[usize]) = if unread_first { (&[1], &[]) } else { (&[], &[1]) };
-            source.saw_unread_dates(first, second);
+            let window = rustgis_geom::Extent::new(0.0, 0.0, 1.0, 1.0);
+            source.saw_unread_dates(&window, first, second);
             let said = source.take_unread_dates();
             assert_eq!((said.0.is_some(), said.1.is_some()), (unread_first, !unread_first));
             // The other kind, found by a later read, is still said; the said kind isn't again.
-            source.saw_unread_dates(&[2], &[2]);
+            source.saw_unread_dates(&window, &[2], &[2]);
             let said = source.take_unread_dates();
             assert_eq!((said.0.is_some(), said.1.is_some()), (!unread_first, unread_first), "unread first: {unread_first}");
             assert_eq!(source.take_unread_dates(), (None, None));
         }
+    }
+
+    /// A window read again replaces its counts; another window adds to them; a clean re-read
+    /// clears its own; past the windows kept apart, counts add up and nothing panics.
+    #[test]
+    fn a_window_read_again_replaces_its_counts() {
+        use super::{Tally, WINDOWS_COUNTED};
+        use rustgis_geom::Extent;
+        let (a, b) = (Extent::new(0.0, 0.0, 1.0, 1.0), Extent::new(2.0, 0.0, 3.0, 1.0));
+        let mut tally = Tally::default();
+        assert_eq!(tally.total(), None);
+        tally.saw(&a, &[0, 3]);
+        tally.saw(&a, &[0, 3]);
+        assert_eq!(tally.total(), Some(vec![0, 3]));
+        tally.saw(&b, &[1]);
+        assert_eq!(tally.total(), Some(vec![1, 3]));
+        tally.saw(&a, &[]);
+        assert_eq!(tally.total(), Some(vec![1]));
+        tally.saw(&b, &[0]);
+        assert_eq!(tally.total(), None);
+        // Two windows in map units read by the same longitude/latitude extent (where the map can't
+        // take their boxes back) are told apart by their boxes: the second's clean read leaves the
+        // first's counts.
+        let mut apart = Tally::default();
+        let first =
+            super::Window { extent: a, complete: true, matched: 1, kept: 1, filtered: false, own: Some(Extent::new(0.0, 0.0, 1.0, 1.0)) };
+        let second = super::Window { own: Some(Extent::new(5.0, 5.0, 6.0, 6.0)), ..first };
+        apart.saw(&first, &[1]);
+        apart.saw(&second, &[0]);
+        assert_eq!(apart.total(), Some(vec![1]));
+        apart.saw(&first, &[0]);
+        assert_eq!(apart.total(), None);
+        let nan = Extent::new(f64::NAN, 0.0, 1.0, 1.0);
+        for _ in 0..2 * WINDOWS_COUNTED {
+            tally.saw(&nan, &[1]);
+        }
+        assert_eq!(tally.total(), Some(vec![2 * WINDOWS_COUNTED]));
+        assert!(tally.windows.len() <= WINDOWS_COUNTED);
+        // The same through the layer: a text kind said once, a re-read of its window not counted again.
+        let mut source = super::SourceLayer::default();
+        source.saw_not_utf8(&a, &[1]);
+        source.saw_not_utf8(&a, &[1]);
+        source.saw_null_text(&a, &[2]);
+        source.saw_null_text(&a, &[2]);
+        assert_eq!(std::mem::take(&mut source.not_utf8).total(), Some(vec![1]));
+        assert_eq!(std::mem::take(&mut source.null_text).total(), Some(vec![2]));
+        source.saw_unread_dates(&a, &[1], &[1]);
+        source.saw_unread_dates(&a, &[1], &[1]);
+        assert_eq!(std::mem::take(&mut source.unread_dates).total(), Some(vec![1]));
+        assert_eq!(std::mem::take(&mut source.rounded_dates).total(), Some(vec![1]));
+    }
+
+    /// A view read's notes are said once for each kind, whatever count a later read of another
+    /// sample gives; a new kind is still said; too many kinds end in one note saying so; a source
+    /// opened anew says them again.
+    #[test]
+    fn view_read_notes_are_said_once_for_each_kind() {
+        let mut source = super::SourceLayer::default();
+        let note = |n: usize| {
+            rustgis_data::loss::Note::plain(format!("{n} of the shapes read (a sample of the layer, which may hold more) have a NaN"))
+        };
+        source.saw_read_notes(&[note(3), "".into(), " ".into()]);
+        source.saw_read_notes(&[note(5)]);
+        assert_eq!(source.take_read_notes(), [note(3)]);
+        source.saw_read_notes(&[note(12), "7 values cut".into()]);
+        assert_eq!(source.take_read_notes(), ["7 values cut"]);
+        assert!(source.take_read_notes().is_empty());
+        // A source with endless kinds of note says the first ones, then one note that there are more.
+        let many: Vec<rustgis_data::loss::Note> = (0..2 * super::READ_NOTE_KINDS)
+            .map(|k| format!("kind {}: 1", char::from(b'a' + (k % 26) as u8).to_string().repeat(k / 26 + 1)).into())
+            .collect();
+        source.saw_read_notes(&many);
+        source.saw_read_notes(&many);
+        let said = source.take_read_notes();
+        assert_eq!(said.len(), super::READ_NOTE_KINDS - 1, "{said:?}");
+        assert!(said.last().is_some_and(|n| n.contains("Load All Features lists them all")), "{said:?}");
+        source.forget_read_notes();
+        source.saw_read_notes(&[note(4)]);
+        assert_eq!(source.take_read_notes(), [note(4)]);
+    }
+
+    /// A note that reports a loss isn't folded into a plain one that reads the same: its code
+    /// is said too, once.
+    #[test]
+    fn a_coded_read_note_is_its_own_kind() {
+        use rustgis_data::loss::{LossCode, Note};
+        let mut source = super::SourceLayer::default();
+        let plain = Note::plain("2 rings left out");
+        let coded = Note::loss(LossCode::DroppedRing, "3 rings left out");
+        source.saw_read_notes(&[plain.clone(), coded.clone(), coded.clone()]);
+        assert_eq!(source.take_read_notes(), [plain, coded]);
+    }
+
+    /// Only counts make two notes one kind: notes differing in another number stay apart.
+    #[test]
+    fn a_read_note_kind_folds_counts_only() {
+        let mut source = super::SourceLayer::default();
+        let epsg = |code: u32| format!("rows in EPSG {code} are read as longitude/latitude");
+        let column = |at: u32| format!("values cut in column {at}");
+        let notes = [
+            "3 of the shapes read have a NaN".to_string(),
+            "5 of the shapes read have a NaN".into(),
+            "roads: so far, 2 values cut (4 fields)".into(),
+            "roads: so far, 7 values cut (1 fields)".into(),
+            epsg(4326),
+            epsg(3857),
+            column(2),
+            column(3),
+            "EPSG:4326: 3 shape(s) left out".into(),
+            "EPSG:3857: 3 shape(s) left out".into(),
+        ];
+        let notes = notes.map(rustgis_data::loss::Note::plain);
+        source.saw_read_notes(&notes);
+        let said = source.take_read_notes();
+        let expected = [&notes[0], &notes[2], &notes[4], &notes[5], &notes[6], &notes[7], &notes[8], &notes[9]];
+        assert_eq!(said.iter().collect::<Vec<_>>(), expected);
+        assert_eq!(super::note_kind("12 of 40 read; 3 left"), "# of 40 read; # left");
+    }
+
+    /// A layer brought back by undo keeps what its live opening said; another opening keeps its own.
+    #[test]
+    fn a_restored_layer_keeps_the_live_openings_read_notes() {
+        let mut live = super::SourceLayer::default();
+        live.saw_read_notes(&["2 shape(s) left out".into()]);
+        let mut snapshot = live.clone();
+        snapshot.hold_read_notes();
+        assert!(snapshot.take_read_notes().is_empty(), "the snapshot leaves the unsaid note to the live layer");
+        assert_eq!(live.take_read_notes(), ["2 shape(s) left out"]);
+        let mut restored = live.clone();
+        restored.forget_read_notes();
+        restored.keep_read_notes(&live);
+        restored.saw_read_notes(&["4 shape(s) left out".into()]);
+        assert!(restored.take_read_notes().is_empty(), "said by the live layer");
+        let other = super::SourceLayer { path: Some("other.shp".into()), ..Default::default() };
+        let mut kept = other.clone();
+        kept.keep_read_notes(&live);
+        kept.saw_read_notes(&["4 shape(s) left out".into()]);
+        assert_eq!(kept.take_read_notes(), ["4 shape(s) left out"], "another opening");
     }
 
     /// A paused schema worker reports real progress; Cancel wins for every source copy and
@@ -2027,7 +2748,7 @@ mod tests {
     #[test]
     fn opening_conversion_notes_are_runtime_only_and_taken_once() {
         let note = "GDAL: 2 features of another geometry type were left out";
-        let mut source = super::SourceLayer { conversion_notes_unsaid: vec![note.into()], ..Default::default() };
+        let mut source = super::SourceLayer { conversion_notes_unsaid: [note].into_iter().collect(), ..Default::default() };
         let saved = serde_json::to_value(&source).unwrap();
         assert!(saved.get("conversion_notes_unsaid").is_none());
         let mut restored: super::SourceLayer = serde_json::from_value(saved).unwrap();

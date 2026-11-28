@@ -10,10 +10,12 @@
 //! project there, unsaved, as a project package opens.
 //!
 //! Coming back, the field's map is packaged as it is, with the photos its features name (in a
-//! layer's `photos` field, paths separated by `;`) under `photos/`. Bring Back Edits
+//! layer's `photos` field, paths separated by `;`) under `photos/`, and the list of what the phone
+//! changed in the rows it was given ([`super::field_changes`]). Bring Back Edits
 //! (`offline.bringBack`) reads such a package in the project it was made from, puts its photos in
-//! a folder beside that project, and copies the edits back to the area's map by feature, as Sync
-//! does, saying which features were changed on both sides.
+//! a folder beside that project, and applies the list to the area's map, saying which features were
+//! changed on both sides. A package without a list (made or opened where none could be kept) is
+//! compared with the area as last synced, as Sync does.
 
 use std::path::{Path, PathBuf};
 
@@ -29,38 +31,57 @@ const BASEMAPS: &str = "basemaps";
 /// The folder of a field package that holds its features' photos.
 const PHOTOS: &str = "photos";
 /// What an offline area's map is called after: `<area> (offline)`.
-pub(crate) const OFFLINE: &str = " (offline)";
+pub const OFFLINE: &str = " (offline)";
 /// The most bytes read from one field package's entries when it is opened.
 const MOST_UNPACKED: usize = rustgis_data::zip::MAX_TOTAL;
+/// Optional information for the crew. Older readers extract it like any other companion file.
+const LEFT_BEHIND: &str = "left-behind.v1.json";
+const MAX_MANIFEST: usize = 256 << 10;
+const MAX_NOTICES: usize = 16;
 
 /// Whether a file name or path is a field package's, ignoring case.
 pub fn is_field_package(name: &str) -> bool {
     name.to_ascii_lowercase().strip_suffix(EXTENSION).is_some_and(|s| s.ends_with('.'))
 }
 
+/// Default name for the save picker before the desktop export starts.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn suggested_name(s: &Session, p: &Value) -> String {
+    let name = s.map().name.as_str();
+    if s.project.field_origin.is_some() || s.opened_package.as_deref().is_some_and(|p| is_field_package(&p.to_string_lossy())) {
+        return name.strip_suffix(OFFLINE).unwrap_or(name).to_string();
+    }
+    if let Some(area) = name.strip_suffix(OFFLINE)
+        && s.project.offline_areas.iter().any(|saved| saved.name.eq_ignore_ascii_case(area))
+    {
+        return area.to_string();
+    }
+    super::ps(p, "name").map(str::trim).filter(|n| !n.is_empty()).map_or_else(|| format!("{name} offline"), str::to_string)
+}
+
 /// A field package of the active map, as (name, bytes).
 ///
-/// An offline area's map (`<area> (offline)` of one of this project's areas, or the map of a
-/// project opened from a field package) is packaged as it is, to bring its edits back. Any other map is first made an offline area of this project (`extent`
+/// The map of a home offline area or of an opened field package goes as it is, so its edits
+/// can come back. Any other map is first made an offline area of this project (`extent`
 /// and `name` as for `offline.download`, the view by default), whose map is packaged.
 ///
 /// Never silent: the raster layers an offline area leaves behind, the tile layers that stay
 /// online (a web address, not an archive), and an archive that couldn't be read are said.
-///
-/// It runs where it is called, on the window's thread from Save (`ui.saveItem`), as Package
-/// Project does: each archive is one read and the zip one write, with no Cancel between them.
 #[cfg(test)]
 pub(crate) fn package(s: &mut Session, p: &Value) -> Result<(String, Vec<u8>), String> {
-    let (name, bytes, notes) = package_output(s, p)?;
+    let made = package_output(s, p);
+    // As the command's end keeps the floors of the ids packages hold.
+    s.keep_field_floors();
+    let (name, bytes, notes) = made?;
     for note in notes {
-        s.notify(note, false);
+        s.say(note);
     }
     Ok((name, bytes))
 }
 
 /// Construction notes describe the delivered package, so callers emit them after delivery.
-pub(crate) fn package_output(s: &mut Session, p: &Value) -> Result<(String, Vec<u8>, Vec<String>), String> {
-    let mut notes = Vec::new();
+pub(crate) fn package_output(s: &mut Session, p: &Value) -> Result<(String, Vec<u8>, rustgis_data::loss::Notes), String> {
+    let mut notes = rustgis_data::loss::Notes::new();
     let (name, bytes) = build_package(s, p, &mut notes)?;
     Ok((name, bytes, notes))
 }
@@ -82,17 +103,20 @@ fn legacy_user(s: &Session) -> Result<(), String> {
 /// carries the area's identities and return check, assigned here the first time and recorded as
 /// one undoable change. Coming back, from a field project, it is that project's own map with the
 /// photos its features name, keeping the origin it was made with. What it leaves behind is added to
-/// `notes`, said once the package has been delivered.
-fn build_package(s: &mut Session, p: &Value, notes: &mut Vec<String>) -> Result<(String, Vec<u8>), String> {
-    macro_rules! note {
-        ($text:expr, $error:expr $(,)?) => {
-            if $error {
-                s.notify($text, true);
-            } else {
-                notes.push(($text).to_string());
-            }
-        };
-    }
+/// `notes`, said once the package has been delivered. Cancel is checked between streamed
+/// chunks, tile archives and the encoding steps. A single archive read or ZIP compression
+/// runs through before the next check.
+fn build_package(s: &mut Session, p: &Value, notes: &mut rustgis_data::loss::Notes) -> Result<(String, Vec<u8>), String> {
+    use rustgis_data::progress;
+    progress::check().map_err(|e| e.to_string())?;
+    let mut losses = rustgis_data::loss::Notes::new();
+    let mut archive_errors = Vec::new();
+    // Each is notified as an error as soon as it is met, and a copy of its text is kept for the
+    // recipient's manifest.
+    let mut archive_error = |s: &mut Session, text: String| {
+        s.notify(text.clone(), true);
+        archive_errors.push(text);
+    };
     let legacy_return = if p.get("legacyReturn").is_some() {
         legacy_user(s)?;
         super::b(p, "legacyReturn").ok_or("legacyReturn must be true or false")?
@@ -109,18 +133,26 @@ fn build_package(s: &mut Session, p: &Value, notes: &mut Vec<String>) -> Result<
     if opened_field && s.project.maps.len() != 1 {
         return Err("a returning field project must hold only its original field map: remove added maps before sending it back".into());
     }
-    // An offline area's map: named for one of this project's areas, or opened from a field
-    // package (the phone's project holds no areas). A map only named so is packaged as any other.
-    let returning = s
-        .map()
-        .name
-        .strip_suffix(OFFLINE)
-        .map(str::to_string)
-        .filter(|area| opened_field || s.project.offline_areas.iter().any(|a| a.name.eq_ignore_ascii_case(area)))
-        .or_else(|| opened_field.then(|| s.map().name.clone()));
+    let home_area = if opened_field { None } else { super::workspace::map_area_index(&s.project, s.project.active_map) };
+    let returning = if opened_field {
+        Some(s.map().name.strip_suffix(OFFLINE).unwrap_or(&s.map().name).to_string())
+    } else {
+        home_area.and_then(|i| s.project.offline_areas.get(i)).map(|area| area.name.clone())
+    };
     // Only a map coming back from the field carries its photos. Its persisted provenance
     // survives an ordinary Save As; going out, the photos named are at home.
     let coming_back = returning.is_some() && opened_field;
+    // Going out from an area's offline map with edits not synced yet, a feature sketched there and
+    // one added to the area's map since can share an id, so the crew's edits would come home to the
+    // wrong one: refused, as Bring Back refuses it, with nothing changed.
+    if let Some(ai) = home_area.filter(|_| returning.is_some())
+        && super::workspace::area_unsynced(&s.project, ai)
+    {
+        let area = s.project.offline_areas.get(ai).map(|a| a.name.clone()).unwrap_or_default();
+        return Err(format!(
+            "offline area '{area}' has edits in its offline map that aren't synced yet, and a package made from it could give the field ids the map uses for other features. Nothing was changed. Sync the area first (Data › Offline › Sync), then make the package again"
+        ));
+    }
     let (area, mut map) = match returning {
         Some(area) => {
             // Its raster layers stay behind, as an offline area's do going out: said.
@@ -129,14 +161,15 @@ fn build_package(s: &mut Session, p: &Value, notes: &mut Vec<String>) -> Result<
             if !rasters.is_empty() {
                 m.release_tiles(&rasters);
                 m.layers.retain(|l| !l.is_raster());
-                note!(format!("{} raster layer(s) were left out of the field package: it holds feature layers", rasters.len()), false);
+                losses.push(format!("{} raster layer(s) were left out of the field package: it holds feature layers", rasters.len()));
             }
             (area, m)
         }
         None => {
             let rasters = s.map().layers.iter().filter(|l| l.is_raster()).count();
-            let features =
-                |m: &rustgis_map::Map| m.layers.iter().filter(|l| !l.is_raster()).map(|l| l.dataset.features.len()).sum::<usize>();
+            let features = |m: &rustgis_map::Map| {
+                m.layers.iter().filter(|l| !l.is_raster() && !l.is_streamed()).map(|l| l.dataset.features.len()).sum::<usize>()
+            };
             let had = features(s.map());
             // The new area's first package is of the state it starts in: made with it, as one undo step.
             let made = field_edit(s, "Create field offline area", |s| {
@@ -152,33 +185,29 @@ fn build_package(s: &mut Session, p: &Value, notes: &mut Vec<String>) -> Result<
             let data =
                 s.project.offline_areas.iter().find(|a| a.name == name).map(|a| a.data.clone()).ok_or("the offline area wasn't made")?;
             if rasters > 0 {
-                note!(format!("{rasters} raster layer(s) were left out of the field package: an offline area holds feature layers"), false,);
+                losses.push(format!("{rasters} raster layer(s) were left out of the field package: an offline area holds feature layers"));
             }
-            note!(
-                format!(
+            notes.push(format!(
                     "Made the offline area '{name}' of this map for the field package: save this project to bring the field's edits back to it later"
-                ),
-                false,
-            );
+                ));
             // The area holds the features its extent (the view, unless one is given) touches.
             let out = had.saturating_sub(features(&data));
             if out > 0 {
-                note!(
-                    format!("{out} feature(s) outside the offline area's extent, or without a shape, stayed out of the field package"),
-                    false,
-                );
+                losses.push(format!(
+                    "{out} feature(s) outside the offline area's extent, or without a shape, stayed out of the field package"
+                ));
             }
-            let mut m = data;
-            m.name = format!("{name}{OFFLINE}");
-            (name, m)
+            (name, data)
         }
     };
     let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
-    let mut budget = MOST_UNPACKED as u64 / 2;
+    let mut budget = most_unpacked() / 2;
     // Each local archive goes in beside the project, its layer reading it from there.
     let (mut online, mut unread, mut uploaded) = (Vec::new(), Vec::new(), Vec::new());
     let mut taken = std::collections::HashSet::new();
+    progress::begin(map.tiles.len());
     for t in &mut map.tiles {
+        progress::step(1).map_err(|e| e.to_string())?;
         let Some(file) = t.archive_file().map(str::to_string) else {
             // An archive added to the web app lives in its memory, not in a file to put in.
             if t.url.starts_with(rustgis_map::tiles::UPLOAD) {
@@ -217,48 +246,117 @@ fn build_package(s: &mut Session, p: &Value, notes: &mut Vec<String>) -> Result<
         }
     }
     if !online.is_empty() {
-        note!(
-            format!(
+        losses.push(format!(
                 "{} tile layer(s) in the field package draw from the web and show only online: {}. Add an MBTiles or PMTiles archive for a basemap with no network",
                 online.len(),
                 online.join(", ")
-            ),
-            false,
-        );
+            ));
     }
     if !uploaded.is_empty() {
-        note!(
+        archive_error(
+            s,
             format!(
                 "{} tile archive(s) added to this browser couldn't be put in the field package, as they live only in its memory: {}. Add them to the field from the file",
                 uploaded.len(),
                 uploaded.join(", ")
             ),
-            true,
         );
     }
     if !unread.is_empty() {
-        note!(format!("{} tile archive(s) couldn't be put in the field package: {}", unread.len(), unread.join(", ")), true);
+        archive_error(s, format!("{} tile archive(s) couldn't be put in the field package: {}", unread.len(), unread.join(", ")));
     }
-    // Coming back, the photos taken in the field go with their features.
+    // The photos the features name go with them: going out, those named here, the features
+    // naming them as before (the phone points them at the unpacked files); coming back, those
+    // taken in the field (and those that came from home, under their paths there).
+    let photos = if coming_back {
+        // Room for the package's own entries, as going out.
+        let most_entries = usize::from(u16::MAX).saturating_sub(entries.len() + 16);
+        take_photos(&mut map, &mut budget, s.project.field_origin.as_ref().map_or("", |o| o.package.as_str()), most_entries)?
+    } else {
+        // Room for the package's own entries (its project, README, notes, marker and index).
+        let most_entries = usize::from(u16::MAX).saturating_sub(entries.len() + 16);
+        collect_photos(&map, &mut budget, most_entries)?
+    };
+    // Coming back, a photo too large for the package was always an error; going out, it stays
+    // home with the others left out.
+    let mut unread = photos.unread;
     if coming_back {
-        let photos = take_photos(&mut map, &mut budget);
-        if !photos.unread.is_empty() {
-            let unread = &photos.unread;
-            note!(format!("{} photo(s) couldn't be put in the field package: {}", unread.len(), unread.join(", ")), true);
+        unread.extend(photos.too_large.iter().map(|path| format!("{path} (too large for the field package)")));
+    }
+    if !unread.is_empty() {
+        archive_error(s, format!("{} photo(s) couldn't be put in the field package: {}", unread.len(), some_of(&unread)));
+    }
+    if !photos.not_pictures.is_empty() {
+        let named = &photos.not_pictures;
+        losses.push(format!(
+            "{} file(s) a photos field names weren't put in the field package: only pictures go ({}): {}",
+            named.len(),
+            PICTURES.join(", "),
+            some_of(named)
+        ));
+    }
+    // Coming back, photos home has are named where they are there; any other photo not on this
+    // device goes back as its name alone.
+    if coming_back && !photos.missing.is_empty() {
+        let named = &photos.missing;
+        losses.push(format!(
+            "{} photo(s) a photos field names aren't on this device, so the field package names them without them: {}",
+            named.len(),
+            some_of(named)
+        ));
+    }
+    if !coming_back {
+        if !photos.missing.is_empty() {
+            let named = &photos.missing;
+            losses.push(format!(
+                "{} photo(s) a photos field names aren't files on this computer by their full path, so they stayed out of the field package: {}",
+                named.len(),
+                some_of(named)
+            ));
         }
-        if !photos.not_pictures.is_empty() {
-            let named = &photos.not_pictures;
-            note!(
-                format!(
-                    "{} file(s) a photos field names weren't put in the field package: only pictures go ({}): {}",
-                    named.len(),
-                    PICTURES.join(", "),
-                    named.join(", ")
+        if !photos.too_large.is_empty() {
+            let named = &photos.too_large;
+            losses.push(format!(
+                "{} photo(s) didn't fit in the field package (its size, index or entry limit), so they stayed home: {}",
+                named.len(),
+                some_of(named)
+            ));
+        }
+    }
+    losses.extend(photos.notes.iter().cloned());
+    // Photos sent out are optional: dropped below if the map needs their room.
+    let carried = if coming_back { 0 } else { photos.entries.iter().filter(|(n, _)| n != INDEX).count() };
+    entries.extend(photos.entries);
+    if coming_back {
+        // What the phone changed in the rows it was given, which Bring Back applies.
+        let package = s.project.field_origin.as_ref().map(|o| o.package.clone()).unwrap_or_default();
+        match s.project.field_origin.as_ref().filter(|_| package.is_empty()) {
+            Some(origin) if origin.generation.is_empty() => losses.push(
+                "The field package goes back as a whole map with no return check: it was made before packages had one, so Bring Back can't tell it from a copy already brought back, and bringing it back may undo or repeat what came home since",
+            ),
+            Some(_) => losses.push(WHOLE_MAP.replace("{why}", "the package was made before packages had an identity of their own")),
+            None => {}
+        }
+        if !package.is_empty() {
+            match super::field_changes::list(s.map(), &package) {
+                Ok(Some(mut changes)) => {
+                    photos_named_at_home(&mut changes)?;
+                    if !changes.gone.is_empty() {
+                        losses.push(format!(
+                            "{} layer(s) the field package gave were removed from its map, so none of their features change at home: {}",
+                            changes.gone.len(),
+                            changes.gone.join(", ")
+                        ));
+                    }
+                    entries.push((super::field_changes::ENTRY.into(), serde_json::to_vec(&changes).map_err(|e| e.to_string())?));
+                }
+                Ok(None) => losses.push(WHOLE_MAP.replace("{why}", "this device doesn't keep the rows the package was given")),
+                Err(e) if e == rustgis_data::DataError::Cancelled.to_string() => return Err(e),
+                Err(e) => losses.push(
+                    WHOLE_MAP.replace("{why}", &format!("the rows the package was given couldn't be read or compared with the map ({e})")),
                 ),
-                false,
-            );
+            }
         }
-        entries.extend(photos.entries);
     }
     // A project of the one map: what else the project holds (tables, notebooks, models, shared
     // items and their paths…) stays at home. The custom colour ramps and styles go with it, as its
@@ -268,11 +366,13 @@ fn build_package(s: &mut Session, p: &Value, notes: &mut Vec<String>) -> Result<
             if !s.project.origin_id.is_empty() {
                 return Err("the field package has an incomplete origin identity; legacy recovery cannot override it".into());
             }
-            notes.push("Legacy field return: its origin is unverified; bring it back only with an explicitly verified legacyArea in the home project".into());
+            notes.push("Legacy field return: its origin is unverified; bring it back only with an explicitly verified legacyArea in the home project");
         }
         s.project.field_origin.clone()
     } else {
-        let ai = s.project.offline_areas.iter().position(|a| a.name.eq_ignore_ascii_case(&area)).ok_or("the offline area was not found")?;
+        let ai = home_area
+            .or_else(|| s.project.offline_areas.iter().position(|a| a.name.eq_ignore_ascii_case(&area)))
+            .ok_or("the offline area was not found")?;
         let new_home = s.project.origin_id.is_empty().then(crate::project::field_id).transpose()?;
         let new_area = s.project.offline_areas.get(ai).is_some_and(|a| a.id.is_empty()).then(crate::project::field_id).transpose()?;
         // The first package of an area gives it the state a return is checked against; later ones
@@ -298,15 +398,17 @@ fn build_package(s: &mut Session, p: &Value, notes: &mut Vec<String>) -> Result<
             })?;
         }
         if assigned_identity {
-            note!("Assigned this legacy offline area an origin identity: save the home project before sending the field package", false);
+            notes.push("Assigned this legacy offline area an origin identity: save the home project before sending the field package");
         } else if gave_generation {
-            note!("Gave this offline area a return check: save the home project before sending the field package", false);
+            notes.push("Gave this offline area a return check: save the home project before sending the field package");
         }
         let home_area = s.project.offline_areas.get(ai).ok_or("the offline area was not found")?;
         Some(crate::project::FieldOrigin {
             project: s.project.origin_id.clone(),
             area: home_area.id.clone(),
             generation: home_area.generation.clone(),
+            package: crate::project::field_id()?,
+            ids: Default::default(),
         })
     };
     if origin
@@ -317,7 +419,71 @@ fn build_package(s: &mut Session, p: &Value, notes: &mut Vec<String>) -> Result<
     }
     let mut project = crate::project::Project::new(area.clone());
     project.field_origin = origin;
-    // Rasters were taken out above, so the map goes as it is.
+    // New layers made in the field are held in the home project's system, as at home.
+    (project.coordinate_system, project.crs_from_first_layer) = (s.project.coordinate_system, s.project.crs_from_first_layer);
+    // The package has no home offline areas and carries its association in field_origin.
+    map.offline_area_id = None;
+    let mut copied = Vec::new();
+    if !coming_back {
+        // Older phones also look at the outgoing title to show Send Field Package.
+        map.name = format!("{area}{OFFLINE}");
+        let extent = s
+            .project
+            .offline_areas
+            .iter()
+            .find(|saved| saved.name.eq_ignore_ascii_case(&area))
+            .ok_or("the offline area was not found")?
+            .extent;
+        let available = project_room(companion_bytes(&entries));
+        copied = copy_streams(&mut map, extent, stream_budget(available), &mut losses)?;
+        // Their photos stay home: a reference copy's edits and photos don't come back. Counted by
+        // their separators, without looking at the disk: a count for the notice.
+        let mut named = 0usize;
+        for (l, fi) in map.layers.iter().filter(|l| copied.contains(&l.id)).flat_map(|l| photos_fields(l).map(move |fi| (l, fi))) {
+            for value in l.dataset.features.column(fi) {
+                progress::check().map_err(|e| e.to_string())?;
+                if let rustgis_data::Value::Text(t) = value {
+                    named += t.split(';').filter(|p| !p.trim().is_empty()).count();
+                }
+            }
+        }
+        if named > 0 {
+            losses.push(format!(
+                "{named} photo reference(s) of layer(s) copied for reference stayed home: those copies' photos don't go in the field package"
+            ));
+        }
+    }
+    // Going out, the highest id each layer has: features added in the field are given ids above it,
+    // and so are those added here, in the area's map or its offline map, while the package is out.
+    if !coming_back && let Some(origin) = project.field_origin.as_mut() {
+        // At least what earlier packages of the area recorded: the area's map, renewed from the
+        // snapshot, holds no floor of its own, and a package still out may hold a higher id.
+        let recorded =
+            s.project.offline_areas.iter().find(|a| a.name.eq_ignore_ascii_case(&area)).map(|a| a.ids.clone()).unwrap_or_default();
+        // New features are given ids above the highest: at `i64::MAX`, the largest a GeoPackage or
+        // PostGIS feature can have, the next would be one neither can hold, and the floor isn't one a
+        // project can keep.
+        if let Some(l) = map.layers.iter().find(|l| !l.is_raster() && l.dataset.features.highest_id() >= i64::MAX.unsigned_abs()) {
+            return Err(format!(
+                "{}: a feature's id is {} or more, so features added in the field couldn't be given ids a GeoPackage or PostGIS table can hold. Give the layer's features smaller ids (copy them to a new layer), then package it",
+                l.name,
+                i64::MAX
+            ));
+        }
+        origin.ids = map
+            .layers
+            .iter()
+            .filter(|l| !l.is_raster())
+            .map(|l| (l.id, l.dataset.features.highest_id().max(recorded.get(&l.id).copied().unwrap_or(0))))
+            .filter(|(_, id)| *id > 0)
+            .collect();
+        if let Some(home) = s.project.offline_areas.iter_mut().find(|a| a.name.eq_ignore_ascii_case(&area)) {
+            for (layer, id) in &origin.ids {
+                let held = home.ids.entry(*layer).or_insert(0);
+                *held = (*held).max(*id);
+            }
+        }
+    }
     project.maps = vec![map];
     let home = &s.project;
     let stayed: Vec<String> = [
@@ -343,57 +509,478 @@ fn build_package(s: &mut Session, p: &Value, notes: &mut Vec<String>) -> Result<
     .map(|(n, what)| format!("{n} {what}"))
     .collect();
     if !stayed.is_empty() {
-        note!(format!("The field package holds only the map '{area}': {} stayed in this project", stayed.join(", ")), false);
+        losses.push(format!("The field package holds only the map '{area}': {} stayed in this project", stayed.join(", ")));
     }
     project.ramps = s.project.ramps.clone();
     project.styles = s.project.styles.clone();
     let readme = format!(
         "{area}: a RustGIS field package.\nOpen it with RustGIS on a phone or a computer (Open Project). Its basemaps are in {BASEMAPS}/.\n"
     );
-    let room = crate::project::max_bytes().min(MOST_UNPACKED as u64).saturating_sub(entries.iter().map(|(_, b)| b.len() as u64).sum());
-    let too_large = || "the field package would be too large: leave a tile archive or some data out".to_string();
-    let (text, report) = crate::durable::output_owned(project, |p| crate::project::json_within(p, room)?.ok_or_else(too_large))?;
+    entries.push(("README.txt".into(), readme.into_bytes()));
+    // With room for the marker a package going out ends with.
+    let mut companions = companion_bytes(&entries) + if coming_back { 0 } else { MARKER_ROOM };
+    let too_large = || "the field package would be too large: leave a tile archive, photos or some data out".to_string();
+    if !copied.is_empty() {
+        let map = project.maps.first().ok_or("the field package holds no map")?;
+        let names: Vec<_> = copied.iter().filter_map(|id| map.layer(*id)).map(|l| l.name.as_str()).collect();
+        losses.push(format!(
+            "{} layer(s) read in place at home were copied for reference: {}. Edits to these copies stay in the field project",
+            names.len(),
+            names.join(", ")
+        ));
+    }
+    let mut manifest = manifest_bytes(&archive_errors, &losses)?;
+    progress::check().map_err(|e| e.to_string())?;
+    let (mut text, mut report) =
+        crate::durable::output(&mut project, None, |p| crate::project::json_within(p, project_room(companions + manifest.len() as u64)))?;
+    // The map comes first: photos it needs the room of stay home (the features still name them
+    // where they are here), and that is said.
+    if text.is_none() && carried > 0 {
+        entries.retain(|(n, _)| !n.starts_with(&format!("{PHOTOS}/")));
+        companions = companion_bytes(&entries) + MARKER_ROOM;
+        // Before the note the fallback below takes back, if it runs.
+        // The note of the layers copied for reference is the last one when there are any (pushed
+        // just before the manifest); the fallback below takes it back first.
+        let at = losses.len() - usize::from(!copied.is_empty());
+        losses.insert(at, format!("{carried} photo(s) stayed home: the map needed the field package's room for them"));
+        manifest = manifest_bytes(&archive_errors, &losses)?;
+        (text, report) = crate::durable::output(&mut project, None, |p| {
+            crate::project::json_within(p, project_room(companions + manifest.len() as u64))
+        })?;
+    }
+    if text.is_none() && !copied.is_empty() {
+        // Row storage and encoded JSON measure different things. The package's hard limit
+        // also includes loaded layers and basemaps, so retry once without the streamed copies.
+        losses.pop();
+        let map = project.maps.first_mut().ok_or("the field package holds no map")?;
+        map.release_tiles(&copied);
+        map.layers.retain(|l| {
+            if copied.contains(&l.id) {
+                losses.push(format!(
+                    "{}: {} feature(s) in the offline area were left out because the field package would be too large: package a smaller area, or save the rows you need as a separate layer (for example, export the filtered rows) and package that layer",
+                    l.name,
+                    l.dataset.features.len()
+                ));
+                false
+            } else {
+                true
+            }
+        });
+        manifest = manifest_bytes(&archive_errors, &losses)?;
+        (text, report) = crate::durable::output(&mut project, None, |p| {
+            crate::project::json_within(p, project_room(companions + manifest.len() as u64))
+        })?;
+    }
+    let text = text.ok_or_else(too_large)?;
+    progress::check().map_err(|e| e.to_string())?;
     crate::durable::notify(s, &report);
     entries.insert(0, (format!("{}.{}", super::items::safe(&area), crate::project::EXTENSION), text.into_bytes()));
-    entries.push(("README.txt".into(), readme.into_bytes()));
-    Ok((area, rustgis_data::zip::write(&entries)?))
+    if !manifest.is_empty() {
+        entries.push((LEFT_BEHIND.into(), manifest));
+    }
+    // Going out, the package says so, with its identity: only its rows are kept as given.
+    if let Some(package) = project.field_origin.as_ref().map(|o| o.package.as_str()).filter(|p| !coming_back && !p.is_empty()) {
+        entries.push((super::field_changes::GIVEN.into(), super::field_changes::given_entry(package)?));
+    }
+    let bytes = rustgis_data::zip::write(&entries)?;
+    progress::check().map_err(|e| e.to_string())?;
+    notes.extend(losses);
+    Ok((area, bytes))
 }
 
-/// A layer's photos field, by its place: its text field named `photos` or `photo`, whatever the
-/// case (as the touch interface names it).
-fn photos_field(layer: &rustgis_map::Layer) -> Option<usize> {
-    layer.dataset.fields.iter().position(|f| {
-        f.ty == rustgis_data::FieldType::Text && (f.name.eq_ignore_ascii_case("photos") || f.name.eq_ignore_ascii_case("photo"))
+/// Said when a returning package goes without its list of changes (`{why}`).
+const WHOLE_MAP: &str = "The field package goes back as a whole map, without the list of what changed in it: {why}. Bring Back refuses it if its offline area has been brought back or synced since the package was made";
+
+/// Builds and stages the package against a shared-row project snapshot. Delivery checks
+/// the live home state before installing the file and recording the new identities or area.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn export_work(s: &Session, p: &Value) -> Result<super::exports::Work, String> {
+    if p.get("legacyReturn").is_some() {
+        legacy_user(s)?;
+    }
+    let path = super::ps(p, "path").ok_or("path is required")?.to_string();
+    not_the_project(s, Path::new(&path))?;
+    let p = p.clone();
+    let construction_notes = s.constructions.output_notes(s.map().layers.iter().map(|l| (s.map().instance_id(), l)))?;
+    let project = s.project.clone();
+    let (view, opened_package) = (s.view_size, s.opened_package.clone());
+    let (opened, state) = (s.opened, s.state());
+    Ok(Box::new(move || {
+        let mut copy = Session::new(project);
+        copy.notices.clear();
+        copy.undo_memory.memory = None;
+        copy.view_size = view;
+        copy.opened_package = opened_package;
+        let before = (copy.project.origin_id.clone(), area_ids(&copy.project));
+        let staged = package_output(&mut copy, &p).and_then(|(area, bytes, notes)| {
+            let answer = packaged(&path, &area, bytes.len());
+            let file = rustgis_data::io::stage_atomic(Path::new(&path), &bytes).map_err(|e| format!("{path}: {e}"))?;
+            // A concurrent sync can advance a home area's generation. A return from the
+            // field owns its snapshot without any home update.
+            let outbound = copy.project.offline_areas.iter().any(|saved| saved.name.eq_ignore_ascii_case(&area));
+            Ok((answer, file, notes, outbound))
+        });
+        // A return spends its package: the rows it gave are let go once the return is written.
+        let spent = spent_package(&copy);
+        rustgis_data::progress::check().map_err(|e| e.to_string())?;
+        let (errors, other): (Vec<_>, Vec<_>) = copy.notices.into_iter().partition(|n| n.error);
+        let diagnostics = errors.into_iter().map(|n| (n.severity, n.text)).collect();
+        let next = copy.project;
+        let change = (before != (next.origin_id.clone(), area_ids(&next))).then_some((next.origin_id, next.offline_areas));
+        let control = rustgis_analysis::control::current();
+        let then: super::exports::Then = Box::new(move |s, answer| {
+            let (result, file, notes, outbound) = staged?;
+            let spent = spent.filter(|_| !outbound);
+            if outbound && (s.opened != opened || s.state() != state) {
+                return Err("the home project changed during packaging; make a new package before sending it to the field".into());
+            }
+            // Only a rename and directory sync run on the window thread. The live authority
+            // check applies until the rename, including when the worker has finished staging.
+            {
+                let _probe = rustgis_analysis::control::install_progress(control);
+                not_the_project(s, file.destination())?;
+                file.commit().map_err(|e| format!("{path}: {e}"))?;
+            }
+            if let Some((origin, areas)) = change {
+                field_edit(s, "Prepare home project for field package", |s| {
+                    s.project.origin_id = origin;
+                    s.project.offline_areas = areas;
+                    Ok(Value::Null)
+                })
+                .map_err(|e| {
+                    format!("{path} was written, but the home project couldn't record its offline area ({e}): make a new package before sending this one")
+                })?;
+            }
+            let mark = s.notice_mark();
+            super::exports::say_coded(
+                s,
+                other.into_iter().map(|n| (n.severity, rustgis_data::loss::Note { loss: n.loss(), text: n.text, tally: None })).collect(),
+            );
+            for note in notes.into_iter().chain(construction_notes) {
+                s.say(note);
+            }
+            spend(s, spent);
+            s.retain_written_notices(mark);
+            *answer = result;
+            Ok(())
+        });
+        Ok(super::exports::Wrote {
+            answer: Value::Null,
+            notes: Default::default(),
+            then: Some(then),
+            written_path: None,
+            download: None,
+            diagnostics,
+            refused_notes: Vec::new(),
+            owner: None,
+            crs_used: Vec::new(),
+        })
+    }))
+}
+
+/// The package a field project's return spends: its own identity, when it has one.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn spent_package(s: &Session) -> Option<String> {
+    s.project.field_origin.as_ref().map(|o| o.package.clone()).filter(|p| !p.is_empty())
+}
+
+/// Once a return of package `spent` has been written: home brings a package back once, so the rows
+/// it gave this device are no longer needed, and are removed. Said either way.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn spend(s: &mut Session, spent: Option<String>) {
+    let Some(package) = spent else { return };
+    match super::field_changes::forget(&package) {
+        Ok(true) => s.notify(
+            "The field package went back: this device no longer keeps the rows it gave. A package comes back once, so make a new field package for more edits",
+            false,
+        ),
+        Ok(false) => {}
+        Err(e) => s.notify(format!("The field package went back, but the rows it gave couldn't be removed from this device: {e}"), true),
+    }
+}
+
+/// Offline area identity state which packaging can change. Feature rows are shared with home
+/// until the worker builds a new area's clipped baseline.
+#[cfg(not(target_arch = "wasm32"))]
+fn area_ids(project: &Project) -> Vec<(String, String, std::collections::BTreeMap<u32, u64>)> {
+    project.offline_areas.iter().map(|a| (a.id.clone(), a.generation.clone(), a.ids.clone())).collect()
+}
+
+fn companion_bytes(entries: &[(String, Vec<u8>)]) -> u64 {
+    entries.iter().map(|(_, bytes)| bytes.len() as u64).sum()
+}
+
+/// The project JSON must fit its own limit and the space left in the unpacked ZIP.
+fn project_room(companions: u64) -> u64 {
+    crate::project::max_bytes().min(most_unpacked().saturating_sub(companions))
+}
+
+/// [`MOST_UNPACKED`], or a smaller limit a test sets ([`tests::with_unpacked`]).
+fn most_unpacked() -> u64 {
+    #[cfg(test)]
+    if let Some(most) = tests::UNPACKED.with(std::cell::Cell::get) {
+        return most;
+    }
+    MOST_UNPACKED as u64
+}
+
+/// Retain one map's worth of clipped streamed rows within a shared budget. Leave some of the
+/// package room for the JSON and plan for both encoders and the other data already in memory.
+fn stream_budget(room: u64) -> usize {
+    let memory = rustgis_data::memory::planned(8 << 20, 128 << 20, 1);
+    memory.min(usize::try_from(room / 2).unwrap_or(usize::MAX))
+}
+
+/// Copies only streams backed by portable reads. Failed or oversized layers are removed
+/// whole, so a missing source or a truncated sample cannot look like a complete field layer.
+fn copy_streams(
+    map: &mut rustgis_map::Map,
+    extent: rustgis_data::Extent,
+    mut budget: usize,
+    losses: &mut rustgis_data::loss::Notes,
+) -> Result<Vec<u32>, String> {
+    let mut copied = Vec::new();
+    let mut omitted = Vec::new();
+    for layer in map.layers.iter_mut().filter(|l| l.is_streamed()) {
+        rustgis_data::progress::check().map_err(|e| e.to_string())?;
+        match copy_stream(layer, extent, budget, losses) {
+            Ok(Some(used)) => {
+                budget -= used;
+                copied.push(layer.id);
+            }
+            Ok(None) => omitted.push(layer.id),
+            Err(error) => {
+                rustgis_data::progress::check().map_err(|e| e.to_string())?;
+                losses.push(format!("1 streamed layer was left out of the field package: {} ({error})", layer.name));
+                omitted.push(layer.id);
+            }
+        }
+    }
+    if !omitted.is_empty() {
+        map.release_tiles(&omitted);
+        let omitted: std::collections::HashSet<_> = omitted.into_iter().collect();
+        map.layers.retain(|l| !omitted.contains(&l.id));
+    }
+    Ok(copied)
+}
+
+/// Counts every in-area row even when the layer is too large, dropping the retained rows as
+/// soon as it cannot fit. Source readers keep one chunk (or one indivisible row) at a time.
+fn copy_stream(
+    layer: &mut rustgis_map::Layer,
+    extent: rustgis_data::Extent,
+    budget: usize,
+    losses: &mut rustgis_data::loss::Notes,
+) -> Result<Option<usize>, String> {
+    use rustgis_data::{Feature, progress, source};
+    let eligible = layer.source.as_ref().is_some_and(|s| s.linked_file().is_some() || s.embedded.is_some());
+    let Some((src, mut dataset)) = (if eligible { layer.chunk_in_extent()? } else { None }) else {
+        let count = layer
+            .source
+            .as_ref()
+            .and_then(|s| s.info())
+            .and_then(|i| i.count)
+            .map_or_else(|| "source feature count unavailable".into(), |count| format!("{count} feature(s) in the source"));
+        losses.push(format!("{}: streamed layer left out because its source can't be copied in pieces ({count})", layer.name));
+        return Ok(None);
+    };
+    let mut rows = Vec::new();
+    let (mut used, mut inside, mut outside) = (0usize, 0usize, 0usize);
+    let mut fits = true;
+    let info = src.info();
+    // Its rows come in the source's own system, held there in the copy; the area is compared in
+    // longitude/latitude.
+    let to_lonlat = src.coord_crs().to(rustgis_data::raster::Crs::LonLat).map_err(|e| format!("{}: {e}", layer.name))?;
+    let batch = src
+        .visit_chunks(Some(extent), 1 << 20, &mut |chunk| {
+            progress::check()?;
+            for row in chunk {
+                // Only a row the copy keeps is reshaped; one past the budget is just counted.
+                let Some((row, bytes)) = (if fits {
+                    source::chunk_memory::clip_row(row, &extent, dataset.fields.len(), &to_lonlat)?
+                } else {
+                    source::chunk_memory::clip_row(row, &extent, 0, &to_lonlat)?
+                }) else {
+                    outside += 1;
+                    continue;
+                };
+                inside += 1;
+                if fits {
+                    // Count twice the row slots for the vector's spare capacity, as it grows.
+                    used = used.saturating_add(bytes.saturating_add(2 * std::mem::size_of::<Feature>()));
+                    fits = used <= budget && rows.try_reserve(1).is_ok();
+                    if fits {
+                        rows.push(row);
+                    } else {
+                        rows = Vec::new();
+                    }
+                }
+            }
+            Ok(())
+        })
+        .map_err(|e| e.to_string())?;
+    let unread = batch.skipped.saturating_add(src.skipped_at_open());
+    if unread > 0 {
+        losses.push(format!("{}: {unread} feature(s) couldn't be read while preparing the field package", layer.name));
+    }
+    if !batch.complete {
+        return Err("the source did not provide a complete read".into());
+    }
+    if !fits {
+        losses.push(format!(
+            "{}: {inside} feature(s) in the offline area were left out because the streamed layer exceeded the field package budget: package a smaller area, or save the rows you need as a separate layer (for example, export the filtered rows) and package that layer",
+            layer.name
+        ));
+        return Ok(None);
+    }
+    // An indexed read can skip the rest of the file outright, so the total outside the area comes
+    // from the source's count. Rows a source refused when it opened are left out of that count
+    // (GeoJSON's reprojection failures, for one) and said above; rows skipped while reading may
+    // not be, so with any of those the rest is a lower bound, said as one.
+    let skipped = batch.skipped as u64;
+    let outside =
+        info.count.map_or(outside as u64, |total| total.saturating_sub(inside as u64).saturating_sub(skipped).max(outside as u64));
+    if outside > 0 {
+        let at_least = if skipped > 0 { "at least " } else { "" };
+        losses.push(format!(
+            "{}: {at_least}{outside} feature(s) outside the offline area's extent, or without a shape, stayed out of the field package",
+            layer.name
+        ));
+    }
+    let counted = [
+        source::unread_dates_note(&info.fields, &batch.unread_dates),
+        source::rounded_dates_note(&info.fields, &batch.rounded_dates),
+        source::null_text_note(&info.fields, &batch.null_text),
+        source::not_utf8_note(&info.fields, &batch.not_utf8, src.text_encoding()),
+    ];
+    losses.extend(info.notes.iter().chain(&batch.notes).cloned().map(|note| note.prefixed(&layer.name)));
+    losses.extend(counted.into_iter().flatten().map(|note| note.prefixed(&layer.name)));
+    // A shape with no place in longitude/latitude is kept as the source holds it (#2032 C2f-4b),
+    // and said, as a whole read says it.
+    dataset.crs_incomplete = src.lost_to_crs();
+    dataset.features = rows.into();
+    if !src.says_unplaced_at_open() {
+        losses.extend(dataset.kept_unplaced_notes()?.into_iter().map(|n| format!("{}: {n}", layer.name)));
+    }
+    if dataset.geometry_type == rustgis_data::GeometryType::None
+        && let Some(g) = dataset.features.geometry(0)
+    {
+        dataset.geometry_type = g.kind();
+    }
+    dataset.source = None;
+    layer.source = None;
+    layer.dataset = dataset;
+    layer.synced = None;
+    super::workspace::unbind_table_edits(layer);
+    layer.selection.clear();
+    layer.touch_geometry();
+    Ok(Some(used))
+}
+
+/// Only portable, redacted summaries go into the archive. Keep the list within the receiver's
+/// diagnostic limits even when a project has thousands of missing layers.
+fn manifest_bytes(errors: &[String], losses: &rustgis_data::loss::Notes) -> Result<Vec<u8>, String> {
+    let total = errors.len() + losses.len();
+    if total == 0 {
+        return Ok(Vec::new());
+    }
+    let mut notes: Vec<_> =
+        errors.iter().map(String::as_str).chain(losses.texts()).take(MAX_NOTICES).map(|s| Session::redacted(s).into_string()).collect();
+    // JSON can grow when text has escapes. Drop the tail and count it if the byte limit is hit.
+    loop {
+        let mut candidate = notes.clone();
+        let omitted = total - notes.len();
+        if omitted > 0 {
+            candidate.push(format!("{omitted} more field package notice(s) were reported when the package was made"));
+        }
+        if let Some(text) = crate::project::json_within(&candidate, MAX_MANIFEST as u64)? {
+            return Ok(text.into_bytes());
+        }
+        notes.pop();
+    }
+}
+
+/// Each of a layer's photos fields, by place: its text fields named `photos` or `photo`, whatever
+/// the case (as the touch interface names them); a layer can have both.
+fn photos_fields(layer: &rustgis_map::Layer) -> impl Iterator<Item = usize> + '_ {
+    layer.dataset.fields.iter().enumerate().filter_map(|(i, f)| {
+        (f.ty == rustgis_data::FieldType::Text && (f.name.eq_ignore_ascii_case("photos") || f.name.eq_ignore_ascii_case("photo")))
+            .then_some(i)
     })
 }
 
 /// Rewrites each photos field of `map` with `rewrite` (one path in, the path to name instead out).
-fn rewrite_photos(map: &mut rustgis_map::Map, mut rewrite: impl FnMut(&str) -> String) {
+fn rewrite_photos(map: &mut rustgis_map::Map, rewrite: impl FnMut(&str) -> String) {
+    let _ = rewrite_photos_until(map, rewrite, || Ok(()));
+}
+
+/// [`rewrite_photos`], asking `go_on` before each row and stopping with its error: Cancel, for
+/// a pass whose reading of a row can look at the disk.
+fn rewrite_photos_until(
+    map: &mut rustgis_map::Map,
+    mut rewrite: impl FnMut(&str) -> String,
+    mut go_on: impl FnMut() -> Result<(), String>,
+) -> Result<(), String> {
     for l in map.layers.iter_mut().filter(|l| !l.is_raster()) {
-        let Some(fi) = photos_field(l) else { continue };
-        for f in &mut l.dataset.features {
-            let Some(rustgis_data::Value::Text(held)) = f.attrs.get(fi) else { continue };
-            // Only the paths rewritten change: the rest of the text stays as it was written, so
-            // a feature isn't seen as edited for its spacing.
-            let (mut out, mut last) = (String::new(), 0);
-            for r in photo_paths(held) {
-                let (Some(before), Some(path)) = (held.get(last..r.start), held.get(r.clone())) else { continue };
-                let new = rewrite(path);
-                if new != path {
-                    out.push_str(before);
-                    out.push_str(&new);
-                    last = r.end;
+        let fields: Vec<usize> = photos_fields(l).collect();
+        let features = &mut l.dataset.features;
+        for fi in fields {
+            for row in 0..features.len() {
+                go_on()?;
+                let rustgis_data::Value::Text(held) = features.value(row, fi) else { continue };
+                if let Some(out) = rewrite_paths(held, &mut rewrite) {
+                    let _ = features.set_value(row, fi, rustgis_data::Value::Text(out));
                 }
-            }
-            if last == 0 {
-                continue;
-            }
-            out.push_str(held.get(last..).unwrap_or_default());
-            if let Some(slot) = f.attrs.get_mut(fi) {
-                *slot = rustgis_data::Value::Text(out);
             }
         }
     }
+    Ok(())
+}
+
+/// A photos field's text `held` with each path rewritten by `rewrite`, or `None` when none
+/// changes. Only the paths rewritten change: the rest of the text stays as it was written, so a
+/// feature isn't seen as edited for its spacing.
+fn rewrite_paths(held: &str, rewrite: &mut impl FnMut(&str) -> String) -> Option<String> {
+    let (mut out, mut last) = (String::new(), 0);
+    for r in photo_paths(held) {
+        let (Some(before), Some(path)) = (held.get(last..r.start), held.get(r.clone())) else { continue };
+        let new = rewrite(path);
+        if new != path {
+            out.push_str(before);
+            out.push_str(&new);
+            last = r.end;
+        }
+    }
+    if last == 0 {
+        return None;
+    }
+    out.push_str(held.get(last..).unwrap_or_default());
+    Some(out)
+}
+
+/// Names each photo a package brought from home by its path at home again in the old values of
+/// `changes`: the field held it at the path it was unpacked to, and Bring Back checks each old
+/// value against home's.
+fn photos_named_at_home(changes: &mut super::field_changes::Changes) -> Result<(), String> {
+    let mut unpacked = Unpacked::new();
+    let package = changes.package.clone();
+    let mut at_home = |path: &str| home_path(&mut unpacked, &package, path);
+    for layer in &mut changes.layers {
+        for given in layer.edited.iter_mut().chain(layer.deleted.iter_mut()) {
+            // Reading a value's paths can look at the disk: Cancel is looked at for each row.
+            rustgis_data::progress::check().map_err(|e| e.to_string())?;
+            for (field, value) in &mut given.values {
+                if !(field.eq_ignore_ascii_case("photos") || field.eq_ignore_ascii_case("photo")) {
+                    continue;
+                }
+                let rustgis_data::Value::Text(held) = value else { continue };
+                if let Some(out) = rewrite_paths(held, &mut at_home) {
+                    *value = rustgis_data::Value::Text(out);
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The most pieces of a photos field (split at `;`) tried as one path with `;` in it.
@@ -435,91 +1022,347 @@ fn photo_paths(held: &str) -> Vec<std::ops::Range<usize>> {
     out
 }
 
-/// The photo files `map`'s features name that are on this device, as package entries under
-/// `photos/` (within `budget`), each feature then naming its photos there; and the photos named
-/// that couldn't be read. Only picture files ([`PICTURES`]) named by an absolute path go in, each
-/// under a plain name ([`plain_name`]): a photos field is free text, and could name any file. A
-/// photo named that isn't on this device (one named at home) is left as it is named.
-fn take_photos(map: &mut rustgis_map::Map, budget: &mut u64) -> Photos {
-    let (mut entries, mut unread, mut not_pictures) = (Vec::new(), Vec::new(), Vec::new());
-    // Each photo's entry and the path it was named by, for the way back.
-    let mut index = String::new();
-    let mut placed: std::collections::HashMap<String, String> = std::collections::HashMap::new();
-    let mut taken = std::collections::HashSet::new();
-    // The files already said (not pictures, or unread): each said once, however many name it.
-    let mut said = std::collections::HashSet::new();
-    rewrite_photos(map, |path| {
-        if let Some(entry) = placed.get(path) {
-            return entry.clone();
-        }
-        if said.contains(path) {
-            return path.to_string();
-        }
-        let file = Path::new(path);
-        // A picture only: a photos field is free text, and could name any file on the device.
-        let picture = file.extension().is_some_and(|e| PICTURES.iter().any(|p| e.eq_ignore_ascii_case(p)));
-        if !file.is_absolute() {
-            return path.to_string();
-        }
-        // Not on this device (a photo named at home): left as named. One there that can't be
-        // looked at is said, as one that can't be read is.
-        match std::fs::metadata(file) {
-            Ok(m) if m.is_file() => {}
-            Ok(_) => return path.to_string(),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return path.to_string(),
-            Err(e) => {
-                said.insert(path.to_string());
-                unread.push(format!("{path} ({e})"));
-                return path.to_string();
+/// The photos `map`'s features name that a package going out carries: each picture named by its
+/// full path on this computer, under `photos/` (within `budget`), with [`INDEX`] giving the path
+/// each was named by, which the phone points the features at the unpacked file by
+/// ([`project_in`]). The features aren't changed here, so the rows the map shares with the
+/// offline area aren't copied. A name a feature already gives under `photos/` isn't used for
+/// another. What stays out is listed by kind. Cancel is checked before each photo is looked at.
+fn collect_photos(map: &rustgis_map::Map, budget: &mut u64, most_entries: usize) -> Result<Photos, String> {
+    let mut found = Photos::default();
+    // Every path named, once, in order; and the names already given under `photos/`, kept.
+    // The names are borrowed from the map's rows, not copied.
+    let (mut named, mut seen, mut taken): (Vec<&str>, std::collections::HashSet<&str>, std::collections::HashSet<String>) =
+        (Vec::new(), std::collections::HashSet::new(), std::collections::HashSet::new());
+    // A streamed layer's photos are left to its copy for reference, which counts them as staying
+    // home (or leaves the layer out): the rows it holds now aren't what the package will hold.
+    for (l, fi) in map.layers.iter().filter(|l| !l.is_raster() && !l.is_streamed()).flat_map(|l| photos_fields(l).map(move |fi| (l, fi))) {
+        for value in l.dataset.features.column(fi) {
+            // Reading a field's paths can look at the disk (a path with a `;` in it).
+            rustgis_data::progress::check().map_err(|e| e.to_string())?;
+            let rustgis_data::Value::Text(held) = value else { continue };
+            for r in photo_paths(held) {
+                let Some(path) = held.get(r) else { continue };
+                if let Some(name) = path.strip_prefix(&format!("{PHOTOS}/")) {
+                    taken.insert(name.to_ascii_lowercase());
+                }
+                if seen.insert(path) {
+                    named.push(path);
+                }
             }
         }
-        if !picture {
-            said.insert(path.to_string());
-            not_pictures.push(path.to_string());
-            return path.to_string();
+    }
+    let (mut index, mut number) = (String::new(), 0u32);
+    // Each photo looked at is a step: its file is read.
+    rustgis_data::progress::begin(named.len());
+    for path in named {
+        rustgis_data::progress::step(1).map_err(|e| e.to_string())?;
+        let file = Path::new(&path);
+        if !file.is_absolute() {
+            found.missing.push(path.to_string());
+            continue;
+        }
+        // The index holds one path a line, its fields split by tabs; a photos field splits its
+        // paths at `;`, which the phone can't tell from one path once the file isn't there.
+        if path.contains(['\t', '\n', '\r', ';']) {
+            found.unread.push(format!("{path} (its name holds a tab, a line break or a ;)"));
+            continue;
+        }
+        let size = match std::fs::metadata(file) {
+            Ok(m) if m.is_file() => m.len(),
+            Ok(_) => {
+                found.missing.push(path.to_string());
+                continue;
+            }
+            // The browser has no files to look at by path: not here either.
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::Unsupported) => {
+                found.missing.push(path.to_string());
+                continue;
+            }
+            Err(e) => {
+                found.unread.push(format!("{path} ({e})"));
+                continue;
+            }
+        };
+        if !file.extension().is_some_and(|e| PICTURES.iter().any(|p| e.eq_ignore_ascii_case(p))) {
+            found.not_pictures.push(path.to_string());
+            continue;
+        }
+        // A short name of plain letters and digits, numbered: two names a system takes for one
+        // (by case or by how an accent is written) or one too long for it can't come of it. The
+        // index keeps the path it was named by.
+        let ext = file.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+        let mut name = String::new();
+        while name.is_empty() || taken.contains(&name) {
+            number += 1;
+            name = format!("home-{number:05}.{ext}");
+        }
+        let entry = format!("{PHOTOS}/{name}");
+        let line = format!("{entry}\t{path}\n");
+        // Past the budget, past what the phone reads of the index, or past the entries a package
+        // holds: it stays home.
+        if size > *budget || (index.len() + line.len()) as u64 > MAX_INDEX || found.entries.len() >= most_entries {
+            found.too_large.push(path.to_string());
+            continue;
         }
         match crate::project::read_file(file, *budget) {
             Ok(bytes) => {
                 *budget = budget.saturating_sub(bytes.len() as u64);
-                let stem = file.file_name().map(|n| plain_name(&n.to_string_lossy())).unwrap_or_else(|| "photo.jpg".into());
-                let mut name = stem.clone();
-                for n in 2.. {
-                    if taken.insert(name.to_ascii_lowercase()) {
-                        break;
-                    }
-                    name = format!("{n}-{stem}");
-                }
-                let entry = format!("{PHOTOS}/{name}");
-                index.push_str(&format!("{entry}\t{path}\n"));
-                entries.push((entry.clone(), bytes));
-                placed.insert(path.to_string(), entry.clone());
-                entry
+                taken.insert(name);
+                index.push_str(&line);
+                found.entries.push((entry, bytes));
             }
-            Err(e) => {
-                said.insert(path.to_string());
-                unread.push(format!("{path} ({e})"));
-                path.to_string()
-            }
+            Err(e) => found.unread.push(format!("{path} ({e})")),
         }
-    });
-    if !index.is_empty() {
-        entries.push((INDEX.to_string(), index.into_bytes()));
     }
-    Photos { entries, unread, not_pictures }
+    if !index.is_empty() {
+        found.entries.push((INDEX.to_string(), index.into_bytes()));
+    }
+    Ok(found)
 }
 
-/// What [`take_photos`] found: the package's photo entries (with [`INDEX`]), the photos that
-/// couldn't be read, and the files named that aren't pictures.
+/// Coming back, the photo files `map`'s features name that are on this device, as package entries under
+/// `photos/` (within `budget`), each feature then naming its photos there, with [`INDEX`] giving
+/// the path each was named by. Only picture files ([`PICTURES`]) named by an absolute path go in,
+/// each under a plain name ([`plain_name`]): a photos field is free text, and could name any file.
+/// A photo that isn't on this device (one named at home) is left as it is named, and listed in
+/// [`Photos::missing`]. A photo a package from home brought is named by
+/// its path at home again, from the [`INDEX`] unpacked beside it ([`home_path`]), and isn't
+/// carried: home has it, so it takes none of the package's room, and a feature whose photos the
+/// field left alone names them as home does. Each row is a counted step, Cancel looked at before
+/// it.
+fn take_photos(map: &mut rustgis_map::Map, budget: &mut u64, package: &str, most_entries: usize) -> Result<Photos, String> {
+    let mut found = Photos::default();
+    // Each photo's entry and the path it was named by, for the way back.
+    let mut index = String::new();
+    let mut placed: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    // The names features already give under `photos/` are kept: no photo carried takes one.
+    let mut taken = std::collections::HashSet::new();
+    for (l, fi) in map.layers.iter().filter(|l| !l.is_raster()).flat_map(|l| photos_fields(l).map(move |fi| (l, fi))) {
+        for value in l.dataset.features.column(fi) {
+            let rustgis_data::Value::Text(held) = value else { continue };
+            for name in held.split(';').filter_map(|p| p.trim().strip_prefix(&format!("{PHOTOS}/"))) {
+                taken.insert(name.to_ascii_lowercase());
+            }
+        }
+    }
+    // The next number to try for each name: photos sharing one don't each count up from 2.
+    let mut next: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
+    // The files already said (missing, not pictures, too large, or unread): each said once,
+    // however many name it.
+    let mut said = std::collections::HashSet::new();
+    // The index unpacked with each folder of photos a package brought: entry → path at home.
+    let mut unpacked = Unpacked::new();
+    // Each row is a counted step, and Cancel is looked at before it: reading a row's paths can
+    // look at the disk.
+    let rows: usize = map.layers.iter().filter(|l| !l.is_raster()).map(|l| photos_fields(l).count() * l.dataset.features.len()).sum();
+    rustgis_data::progress::begin(rows);
+    let go_on = || rustgis_data::progress::step(1).map_err(|e| e.to_string());
+    rewrite_photos_until(
+        map,
+        |path| {
+            if let Some(entry) = placed.get(path) {
+                return entry.clone();
+            }
+            if said.contains(path) {
+                return path.to_string();
+            }
+            // Brought from home in this package: named where it is at home, and not carried back.
+            let at_home = home_path(&mut unpacked, package, path);
+            if at_home != path {
+                placed.insert(path.to_string(), at_home.clone());
+                return at_home;
+            }
+            let file = Path::new(path);
+            // A picture only: a photos field is free text, and could name any file on the device.
+            let picture = file.extension().is_some_and(|e| PICTURES.iter().any(|p| e.eq_ignore_ascii_case(p)));
+            if !file.is_absolute() {
+                said.insert(path.to_string());
+                found.missing.push(path.to_string());
+                return path.to_string();
+            }
+            // Not on this device (in a returning package, a photo named at home): left as named. One
+            // there that can't be looked at is said, as one that can't be read is.
+            let size = match std::fs::metadata(file) {
+                Ok(m) if m.is_file() => m.len(),
+                // A folder, or nothing there: no photo file on this device.
+                Ok(_) => {
+                    said.insert(path.to_string());
+                    found.missing.push(path.to_string());
+                    return path.to_string();
+                }
+                // The browser has no files to look at by path: not here either.
+                Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::Unsupported) => {
+                    said.insert(path.to_string());
+                    found.missing.push(path.to_string());
+                    return path.to_string();
+                }
+                Err(e) => {
+                    said.insert(path.to_string());
+                    found.unread.push(format!("{path} ({e})"));
+                    return path.to_string();
+                }
+            };
+            if !picture {
+                said.insert(path.to_string());
+                found.not_pictures.push(path.to_string());
+                return path.to_string();
+            }
+            // The index holds one path a line, its fields split by tabs: one holding either would be
+            // read back as another path.
+            if path.contains(['\t', '\n', '\r']) {
+                said.insert(path.to_string());
+                found.unread.push(format!("{path} (its name holds a tab or a line break)"));
+                return path.to_string();
+            }
+            // Past the budget, past what the computer reads of the index (its line as long as it can
+            // be, with a numbered name), or past the entries a package holds: it stays on the phone.
+            let longest_line = PHOTOS.len() + 8 + file.file_name().map_or(0, |n| n.len()) + path.len() + 2;
+            if size > *budget || (index.len() + longest_line) as u64 > MAX_INDEX || found.entries.len() >= most_entries {
+                said.insert(path.to_string());
+                found.too_large.push(path.to_string());
+                return path.to_string();
+            }
+            match crate::project::read_file(file, *budget) {
+                Ok(bytes) => {
+                    *budget = budget.saturating_sub(bytes.len() as u64);
+                    let stem = file.file_name().map(|n| plain_name(&n.to_string_lossy())).unwrap_or_else(|| "photo.jpg".into());
+                    let mut name = stem.clone();
+                    let from = next.entry(stem.to_ascii_lowercase()).or_insert(2);
+                    for n in *from.. {
+                        if taken.insert(name.to_ascii_lowercase()) {
+                            *from = n;
+                            break;
+                        }
+                        name = format!("{n}-{stem}");
+                    }
+                    let entry = format!("{PHOTOS}/{name}");
+                    index.push_str(&format!("{entry}\t{path}\n"));
+                    found.entries.push((entry.clone(), bytes));
+                    placed.insert(path.to_string(), entry.clone());
+                    entry
+                }
+                Err(e) => {
+                    said.insert(path.to_string());
+                    found.unread.push(format!("{path} ({e})"));
+                    path.to_string()
+                }
+            }
+        },
+        go_on,
+    )?;
+    for (folder, read) in &unpacked {
+        if let Err(e) = read {
+            found.notes.push(format!(
+                "The photo index of the field package this map came from couldn't be read ({}: {e}): its photos go back as copies, not as the computer's own files",
+                folder.display()
+            ));
+        }
+    }
+    if !index.is_empty() {
+        found.entries.push((INDEX.to_string(), index.into_bytes()));
+    }
+    Ok(found)
+}
+
+/// The first few of `names`, and how many more: a photos layer can name thousands.
+fn some_of(names: &[String]) -> String {
+    const SHOWN: usize = 10;
+    let first = names.iter().take(SHOWN).cloned().collect::<Vec<_>>().join(", ");
+    match names.len().saturating_sub(SHOWN) {
+        0 => first,
+        more => format!("{first} and {more} more"),
+    }
+}
+
+/// The [`INDEX`] of each folder of photos a package unpacked, read once: entry → path at home.
+type Unpacked = std::collections::HashMap<PathBuf, Result<std::collections::HashMap<String, String>, String>>;
+
+/// The path a photo at `path` was named by at home, when a package brought it from there (the
+/// [`INDEX`] unpacked beside it names it); otherwise `path` itself.
+fn home_path(unpacked: &mut Unpacked, package: &str, path: &str) -> String {
+    let file = Path::new(path);
+    // Only a full path names an unpacked file: a relative one would be looked for wherever the
+    // app runs.
+    if !file.is_absolute() {
+        return path.to_string();
+    }
+    file.parent()
+        .zip(file.file_name())
+        .and_then(|(folder, own)| {
+            let index = unpacked.entry(folder.to_path_buf()).or_insert_with(|| unpacked_index(folder, package));
+            index.as_ref().ok()?.get(&format!("{PHOTOS}/{}", own.to_string_lossy())).cloned()
+        })
+        .unwrap_or_else(|| path.to_string())
+}
+
+/// The [`INDEX`] a package unpacked into `folder` (its `photos` folder), as entry → path named
+/// by where it was packaged; empty where there is none. One that is there but can't be read is an
+/// error, said by the caller: its photos can't be told from the field's.
+fn unpacked_index(folder: &Path, package: &str) -> Result<std::collections::HashMap<String, String>, String> {
+    // Only this field project's package from home: one that went out names itself beside its
+    // photos (`given.v1.json`). A return opened elsewhere has none, and another package's photos
+    // aren't this one's, so their photos go back as they are.
+    if folder.file_name().is_none_or(|n| n != PHOTOS) {
+        return Ok(std::collections::HashMap::new());
+    }
+    // A marker that is there but can't be read is a damaged package, said by the caller.
+    let marked = match folder.parent() {
+        Some(dir) => super::field_changes::marked(dir, package)?,
+        None => false,
+    };
+    if !marked {
+        return Ok(std::collections::HashMap::new());
+    }
+    // A package's own index, read within a bound: one line for each photo it carried. A package
+    // that carried no photo has none; one whose photos are there without it is damaged.
+    let file = folder.join(INDEX_FILE);
+    if matches!(std::fs::symlink_metadata(&file), Err(e) if e.kind() == std::io::ErrorKind::NotFound) {
+        let photos = std::fs::read_dir(folder).map_err(|e| format!("{}: {e}", folder.display()))?.next().is_some();
+        return if photos { Err(format!("{}: missing beside the photos", file.display())) } else { Ok(std::collections::HashMap::new()) };
+    }
+    let bytes = crate::project::read_file(&file, MAX_INDEX)?;
+    let text = String::from_utf8(bytes).map_err(|_| format!("{}: not UTF-8 text", file.display()))?;
+    let mut index = std::collections::HashMap::new();
+    // One the package didn't write that way (a line without its two fields, an entry listed twice)
+    // is damaged: none of it is trusted, and the caller says so.
+    for line in text.lines() {
+        let (entry, named) = line.split_once('\t').ok_or_else(|| format!("{}: a line isn't an entry and a path", file.display()))?;
+        if index.insert(entry.to_string(), named.to_string()).is_some() {
+            return Err(format!("{}: {entry} is listed twice", file.display()));
+        }
+    }
+    Ok(index)
+}
+
+/// The most a package's photo index is read: a line for each of many thousand photos.
+const MAX_INDEX: u64 = 16 << 20;
+
+/// The room kept in a package going out for the marker it ends with
+/// ([`super::field_changes::GIVEN`]), which is read back within the same bound.
+const MARKER_ROOM: u64 = 4096;
+
+/// What [`take_photos`] found: the package's photo entries (with [`INDEX`]), and the photos named
+/// that stay out of it: not on this device (or not named by a full path), not pictures, past the
+/// package's budget, or unreadable.
+#[derive(Default)]
 struct Photos {
     entries: Vec<(String, Vec<u8>)>,
-    unread: Vec<String>,
+    /// What couldn't be told about the photos as a whole (a package's photo index unreadable).
+    notes: Vec<String>,
+    missing: Vec<String>,
     not_pictures: Vec<String>,
+    too_large: Vec<String>,
+    unread: Vec<String>,
 }
 
 /// The entry listing each photo of a package and the path its feature named it by before
 /// (`photos/a.jpg<TAB>/storage/…/a.jpg`), so a photo brought back to where it already is keeps
 /// that path.
 const INDEX: &str = "photos/index.tsv";
+
+/// [`INDEX`]'s file name, in the folder a package's photos are unpacked into.
+const INDEX_FILE: &str = "index.tsv";
 
 /// The extensions of the picture files a returning field package carries.
 const PICTURES: &[&str] = &["jpg", "jpeg", "png", "heic", "heif", "webp"];
@@ -559,11 +1402,21 @@ fn plain_file(file: &str) -> bool {
 /// folder beside this project (`<area> photos`), or the app's own `field photos/<area>` for a
 /// project not saved yet, and its features name them there; one whose name is taken there by
 /// other bytes gets a name of its own (`2-<name>`), and an entry that isn't a plain file name is
-/// left out and counted. Then its edits are copied back to the area's map by feature, as Sync does
-/// (`sync_area`), which says the conflicts.
+/// left out and counted. Then its list of changes is applied to the area's map
+/// ([`super::field_changes::apply`]); a package without one is compared with the area as last
+/// synced, as Sync does (`sync_area`), and only while the area is as it was when the package was
+/// made. Each says the conflicts. A package comes back once: its identity is kept with the area,
+/// and a package of that identity is refused after.
 ///
-/// It runs where it is called, on the window's thread, as Sync does: the package is one read, each
-/// photo one write, and the sync one pass over the area's features, with no Cancel between them.
+/// It runs where it is called, on the window's thread, as it did before packages carried a list of
+/// changes and as Sync does: it changes the area's map, the area and its offline map, and writes
+/// the photos, as one undoable step, which none of the background paths (tools, exports, reads,
+/// rasters) carries yet; moving it to one, with progress and Cancel, belongs with #1562. Its work:
+/// the package is one read, each photo one write, the changes one pass over each changed layer of
+/// the map and of the package's map, and, when the area's offline map is open with rows no longer
+/// shared with its snapshot, one comparison of those rows with the snapshot's
+/// ([`super::workspace::area_unsynced`]); a whole map, one pass over the area's features. No
+/// Cancel between them.
 pub(crate) fn bring_back(s: &mut Session, p: &Value) -> Result<Value, String> {
     let legacy_area = if p.get("legacyArea").is_some() {
         legacy_user(s)?;
@@ -585,9 +1438,15 @@ pub(crate) fn bring_back(s: &mut Session, p: &Value) -> Result<Value, String> {
     // Photo entries that aren't a plain file name, left out.
     let mut strange = 0usize;
     let mut index = String::new();
+    let mut changes = None;
+    let mut outbound = false;
     for (name, data) in entries {
         if name == INDEX {
             index = String::from_utf8_lossy(&data).into_owned();
+        } else if name == super::field_changes::ENTRY {
+            changes = Some(data);
+        } else if name == super::field_changes::GIVEN {
+            outbound = true;
         } else if !name.contains('/') && crate::project::is_project_file(&name) {
             text = Some(String::from_utf8(data).map_err(|_| "the field package's project is damaged".to_string())?);
         } else if let Some(file) = name.strip_prefix(&format!("{PHOTOS}/")) {
@@ -600,7 +1459,15 @@ pub(crate) fn bring_back(s: &mut Session, p: &Value) -> Result<Value, String> {
         }
     }
     let text = text.ok_or("the file holds no field package's project")?;
-    let project = Project::from_import_json(&text, None)?;
+    // A package made here to go out, not one coming back: bringing it back would record it as
+    // returned, and refuse the phone's real return after.
+    if outbound {
+        return Err("this field package was made here to go to the field, not sent back from it: Bring Back reads the package the phone sends with Send Field Package. Nothing was changed".into());
+    }
+    // Held within where the package came from ([`Session::file_reach`]) before its read reads
+    // anything it names.
+    let (project, named) = Project::from_import_json_within(&text, None, s.file_reach(p))?;
+    named.say(s, "the field package");
     let ai = if let Some(area) = legacy_area {
         let raw: Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
         // Only entirely absent identities qualify. Null/empty/malformed metadata is not a
@@ -637,10 +1504,24 @@ pub(crate) fn bring_back(s: &mut Session, p: &Value) -> Result<Value, String> {
             .ok_or("this project has no offline area with the field package's identity: open the project as saved after packaging")?
     };
     let area = s.project.offline_areas.get(ai).ok_or("no such area")?.name.clone();
-    // The package must be of the area's state as it is: a copy of a package already brought back (a
-    // second phone's, or the same phone's second return), or one made before a sync, would undo or
-    // repeat what came home since. Nothing has been changed yet.
-    if let Some(origin) = project.field_origin.as_ref().filter(|_| legacy_area.is_none()) {
+    let origin = project.field_origin.as_ref().filter(|_| legacy_area.is_none());
+    let package = origin.map(|o| o.package.clone()).unwrap_or_default();
+    // A package comes back once: its changes applied again would be repeated.
+    if !package.is_empty() && s.project.offline_areas.get(ai).is_some_and(|a| a.returned.contains(&package)) {
+        return Err(format!(
+            "this field package was brought back to offline area '{area}' already, so bringing it back again would repeat its changes. Nothing was changed. Give each phone a package of its own, and a new one for more edits after a Bring Back: make it from the area's offline map"
+        ));
+    }
+    let changes = match changes {
+        Some(bytes) if !package.is_empty() => Some(super::field_changes::Changes::read(&bytes, &package)?),
+        Some(_) => return Err("the field package lists its changes but has no identity of its own: it is damaged".into()),
+        None => None,
+    };
+    // Without a list of its changes, the package's map is compared with the area as last synced, so
+    // it must be of that state: a copy of a package already brought back (a second phone's, or the
+    // same phone's second return), or one made before a sync, would undo or repeat what came home
+    // since. Nothing has been changed yet.
+    if let Some(origin) = origin.filter(|_| changes.is_none()) {
         let held = s.project.offline_areas.get(ai).map(|a| a.generation.as_str()).unwrap_or_default();
         if origin.generation.is_empty() {
             s.notify(
@@ -655,6 +1536,13 @@ pub(crate) fn bring_back(s: &mut Session, p: &Value) -> Result<Value, String> {
             ));
         }
     }
+    // An offline map of the area open here with edits not synced yet would be replaced as the area
+    // is renewed from its map: refused first, with nothing changed.
+    if super::workspace::area_unsynced(&s.project, ai) {
+        return Err(format!(
+            "offline area '{area}' has edits in its offline map that aren't synced yet, and bringing the field package back would replace them. Nothing was changed. Sync the area first (Data › Offline › Sync), then Bring Back again"
+        ));
+    }
     if project.maps.len() != 1 {
         return Err("a field package must hold exactly its original field map".into());
     }
@@ -663,17 +1551,81 @@ pub(crate) fn bring_back(s: &mut Session, p: &Value) -> Result<Value, String> {
     // must be the area's own, of the same kind (a name may have changed in the field), or features
     // of other layers would be changed.
     let baseline = s.project.offline_areas.get(ai).map(|a| &a.data).ok_or("no such area")?;
-    let foreign = edited
-        .layers
-        .iter()
-        .filter(|l| !l.is_raster())
-        .any(|l| baseline.layers.iter().find(|b| b.id == l.id).is_some_and(|b| b.geometry_type() != l.geometry_type()))
-        || !edited.layers.iter().any(|l| baseline.layers.iter().any(|b| b.id == l.id));
+    let foreign =
+        edited.layers.iter().filter(|l| !l.is_raster()).any(|l| {
+            baseline.layers.iter().find(|b| b.id == l.id).is_some_and(|b| !b.is_streamed() && b.geometry_type() != l.geometry_type())
+        }) || !edited.layers.iter().any(|l| baseline.layers.iter().any(|b| b.id == l.id));
     if foreign {
         return Err(format!(
             "the field package's map isn't one made from this project's offline area '{area}': its layers aren't the area's. Open the project it was made from"
         ));
     }
+    let mut reference = Vec::new();
+    // A layer the area has no copy of (one added in the field) isn't the area's: matched by id
+    // alone, it could reach a home layer of the same id. Left out, and said.
+    let mut unowned = Vec::new();
+    edited.layers.retain(|l| {
+        if !l.is_raster() && !baseline.layers.iter().any(|b| b.id == l.id) {
+            unowned.push(l.name.clone());
+            return false;
+        }
+        let keep = !baseline.layers.iter().any(|b| b.id == l.id && b.is_streamed());
+        if !keep {
+            reference.push(l.name.clone());
+        }
+        keep
+    });
+    // The changes to the layers left out (copies of sources read in place, layers the area hasn't)
+    // stay in the field project with them.
+    let changes = changes.map(|mut c| {
+        c.layers.retain(|lc| edited.layers.iter().any(|l| l.id == lc.layer));
+        c
+    });
+    let skipped_photos = if (!reference.is_empty() || !unowned.is_empty()) && !photos.is_empty() {
+        let before = photos.len();
+        // An entry may be shared by a kept feature and a dropped one. Only discard entries
+        // left without a reference among the layers passed to Sync.
+        let mut unused: std::collections::HashSet<_> = photos.iter().map(|(name, _)| name.clone()).collect();
+        let prefix = format!("{PHOTOS}/");
+        for (layer, field) in edited.layers.iter().filter(|l| !l.is_raster()).flat_map(|l| photos_fields(l).map(move |fi| (l, fi))) {
+            for value in layer.dataset.features.column(field) {
+                let rustgis_data::Value::Text(text) = value else { continue };
+                for span in photo_paths(text) {
+                    if let Some(name) = text.get(span).and_then(|path| path.strip_prefix(&prefix)) {
+                        unused.remove(name);
+                    }
+                }
+            }
+        }
+        photos.retain(|(name, _)| !unused.contains(name));
+        before - photos.len()
+    } else {
+        0
+    };
+    // With a list of changes, only the photos of the cells it changes and the features it adds
+    // come home: a cell the field didn't change stays as home has it, so its photo would be kept
+    // with nothing naming it.
+    let unchanged_photos = match &changes {
+        Some(changes) if !photos.is_empty() => {
+            let home = s.project.offline_areas.get(ai).and_then(|a| s.project.maps.iter().find(|m| m.name.eq_ignore_ascii_case(&a.map)));
+            let named = super::field_changes::photos_named(
+                &edited,
+                home,
+                changes,
+                |l| photos_fields(l).collect(),
+                |text| {
+                    photo_paths(text)
+                        .into_iter()
+                        .filter_map(|r| text.get(r).and_then(|p| p.strip_prefix(&format!("{PHOTOS}/"))).map(str::to_string))
+                        .collect()
+                },
+            );
+            let before = photos.len();
+            photos.retain(|(name, _)| named.contains(name));
+            before - photos.len()
+        }
+        _ => 0,
+    };
     // The photos, beside the project, and the features naming them there.
     let mut put = 0usize;
     let mut renamed = 0usize;
@@ -731,20 +1683,25 @@ pub(crate) fn bring_back(s: &mut Session, p: &Value) -> Result<Value, String> {
         folder = Some((dir, photos, placed));
     }
     // Fields the field added (a layer's photos field, made with its first photo) come too.
-    let added = take_new_fields(s, ai, &edited);
+    // A list of changes names the fields the field added; a whole map is compared with the area.
+    let added = match &changes {
+        Some(changes) => super::field_changes::add_fields(s, ai, changes),
+        None => take_new_fields(s, ai, &edited),
+    };
     if !added.is_empty() {
         s.notify(format!("Added the field(s) the field package's layers added: {}", added.join(", ")), false);
     }
-    let mut done = super::workspace::sync_area(s, ai, &edited)?;
-    // The phone keeps its own ids: a feature it added whose id was taken here comes back next time
-    // under that id, and is replaced then.
+    let mut done = match &changes {
+        Some(changes) => super::field_changes::apply(s, ai, &edited, changes)?,
+        None => super::workspace::sync_area(s, ai, &edited, &package)?,
+    };
+    if !package.is_empty()
+        && let Some(a) = s.project.offline_areas.get_mut(ai)
+    {
+        a.returned.push(package.clone());
+    }
     if let Some(n) = done.get("renumbered").and_then(Value::as_u64).filter(|n| *n > 0) {
-        s.notify(
-            format!(
-                "{n} feature(s) added in the field took a new id here, theirs being used in this map already. A later field package from the same phone replaces them under another new id: send a new field package for more edits"
-            ),
-            false,
-        );
+        s.notify(format!("{n} feature(s) added in the field took a new id here, theirs being used in this map already"), false);
     }
     // The edits are back: now the photos are written. One that can't be takes those written before
     // it away again, and the command fails (the project is put back as it was).
@@ -779,6 +1736,37 @@ pub(crate) fn bring_back(s: &mut Session, p: &Value) -> Result<Value, String> {
             summary.push_str(&format!(" ({renamed} under a new name: one of its name was there already)"));
         }
     }
+    if !reference.is_empty() {
+        s.notify(
+            format!(
+                "Bring Back skipped {} layer(s) copied from sources read in place at home. Any edits to them stay in the field project: {}",
+                reference.len(),
+                reference.join(", ")
+            ),
+            false,
+        );
+    }
+    if !unowned.is_empty() {
+        s.notify(
+            format!(
+                "Bring Back skipped {} layer(s) that aren't in offline area '{area}' (added in the field). Their features stay in the field project: {}",
+                unowned.len(),
+                unowned.join(", ")
+            ),
+            false,
+        );
+    }
+    if unchanged_photos > 0 {
+        s.notify(
+            format!(
+                "Bring Back left out {unchanged_photos} photo(s) that no change it brings back names (photos the field didn't change, or of features deleted here): home's are kept"
+            ),
+            false,
+        );
+    }
+    if skipped_photos > 0 {
+        s.notify(format!("Bring Back skipped {skipped_photos} photo(s) without a feature in the layers being brought back"), false);
+    }
     if strange > 0 {
         s.notify(format!("{strange} photo(s) in the field package weren't brought back: their names aren't plain file names"), true);
     }
@@ -795,42 +1783,36 @@ pub(crate) fn bring_back(s: &mut Session, p: &Value) -> Result<Value, String> {
 }
 
 /// Adds to offline area `ai`'s source layers, and to the area's own copy of them (so features
-/// aren't all taken as edited for lacking it), the fields `edited`'s layers have after theirs: a
-/// field the field added. Only fields added after all of the layer's own, of names it hasn't;
-/// fields that differ otherwise are left for the sync to refuse. Returns them as `layer: field`.
+/// aren't all taken as edited for lacking it), the fields `edited`'s layers have that neither has:
+/// a field the field added (a layer's photos field, made with its first photo). A field the area's
+/// copy has and the source hasn't was removed at home, and isn't put back. Returns them as
+/// `layer: field`.
 fn take_new_fields(s: &mut Session, ai: usize, edited: &rustgis_map::Map) -> Vec<String> {
     let Some(area) = s.project.offline_areas.get(ai) else { return Vec::new() };
     let source = area.map.clone();
-    let same = |a: &[rustgis_data::Field], b: &[rustgis_data::Field]| {
-        a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.name.eq_ignore_ascii_case(&y.name) && x.ty == y.ty)
-    };
+    let Some(si) = s.project.maps.iter().position(|m| m.name.eq_ignore_ascii_case(&source)) else { return Vec::new() };
     let mut added = Vec::new();
     for ol in edited.layers.iter().filter(|l| !l.is_raster()) {
-        let fields = &ol.dataset.fields;
-        let Some(si) = s.project.maps.iter().position(|m| m.name.eq_ignore_ascii_case(&source)) else { break };
         let Some(sl) = s.project.maps.get(si).and_then(|m| m.layers.iter().find(|l| l.id == ol.id && !l.is_raster())) else { continue };
-        let had = sl.dataset.fields.len();
-        let base_same = s
-            .project
-            .offline_areas
-            .get(ai)
-            .and_then(|a| a.data.layers.iter().find(|l| l.id == ol.id))
-            .is_none_or(|b| same(&b.dataset.fields, &sl.dataset.fields));
-        let Some(extra) = fields.get(had..).filter(|e| !e.is_empty()) else { continue };
-        if !base_same || !fields.get(..had).is_some_and(|own| same(own, &sl.dataset.fields)) {
-            continue;
-        }
-        if extra.iter().any(|f| sl.dataset.field_index(&f.name).is_some()) {
+        let base = s.project.offline_areas.get(ai).and_then(|a| a.data.layers.iter().find(|l| l.id == ol.id));
+        let extra: Vec<rustgis_data::Field> = ol
+            .dataset
+            .fields
+            .iter()
+            .filter(|f| sl.dataset.field_index(&f.name).is_none() && base.is_none_or(|b| b.dataset.field_index(&f.name).is_none()))
+            .cloned()
+            .collect();
+        if extra.is_empty() {
             continue;
         }
         let name = sl.name.clone();
         if let Some(l) = s.project.maps.get_mut(si).and_then(|m| m.layers.iter_mut().find(|l| l.id == ol.id)) {
-            for f in extra {
+            for f in &extra {
                 l.dataset.ensure_field(&f.name, f.ty);
             }
         }
         if let Some(b) = s.project.offline_areas.get_mut(ai).and_then(|a| a.data.layers.iter_mut().find(|l| l.id == ol.id)) {
-            for f in extra {
+            for f in &extra {
                 b.dataset.ensure_field(&f.name, f.ty);
             }
         }
@@ -860,22 +1842,23 @@ fn fresh_dir(base: &Path, name: &str) -> PathBuf {
 }
 
 /// Unpacks a field package's `bytes` into a folder of its own in the app's folder (`field/<name>`,
-/// numbered when that is taken) and returns the folder and the project's text. An entry that
+/// numbered when that is taken) and returns the folder, project text and construction notices. An entry that
 /// would land outside the folder is refused, and the package with it.
 ///
 /// The project's own paths are trusted as a project file's are: a package from someone else can
 /// name files outside the folder, as a `.rgis` can.
-pub(crate) fn unpack(bytes: &[u8], stem: &str) -> Result<(PathBuf, String), String> {
+pub(crate) fn unpack(bytes: &[u8], stem: &str) -> Result<(PathBuf, String, Vec<String>), String> {
     let dir = unpack_dir(stem)?;
-    let text = unpack_into(bytes, &dir)?;
-    Ok((dir, text))
+    let (text, notes) = unpack_into(bytes, &dir)?;
+    Ok((dir, text, notes))
 }
 
 /// Unpacks a field package's `bytes` into `dir`, a folder not there yet (see [`unpack`]), and
-/// returns the project's text. A write that fails removes what was written.
-fn unpack_into(bytes: &[u8], dir: &Path) -> Result<String, String> {
+/// returns the project text and its optional notices. A write that fails removes what was written.
+pub(crate) fn unpack_into(bytes: &[u8], dir: &Path) -> Result<(String, Vec<String>), String> {
     let entries = rustgis_data::zip::read(bytes)?;
     let mut project = None;
+    let mut manifest = None;
     let mut files = Vec::new();
     for (name, data) in entries {
         let parts: Vec<&str> = name.split(['/', '\\']).filter(|p| !p.is_empty()).collect();
@@ -888,12 +1871,19 @@ fn unpack_into(bytes: &[u8], dir: &Path) -> Result<String, String> {
             }
             project = Some(String::from_utf8(data).map_err(|_| "the field package's project is damaged".to_string())?);
         } else {
+            if parts.as_slice() == [LEFT_BEHIND] {
+                if manifest.is_some() {
+                    return Err("the field package holds more than one list of what stayed behind".into());
+                }
+                manifest = Some(read_manifest(&data));
+            }
             files.push((parts.iter().collect::<PathBuf>(), data));
         }
     }
     let text = project.ok_or("the field package holds no project")?;
-    // Read before anything is written: a project that can't be read leaves no folder behind.
-    Project::from_import_json(&text, Some(dir))?;
+    // Checked before anything is written: a project that can't be read leaves no folder behind.
+    // Nothing it names is read here; that waits for its hold ([`project_in_within`]).
+    Project::check_import_json(&text, Some(dir))?;
     if dir.exists() {
         return Err(format!("{}: the folder is already there", dir.display()));
     }
@@ -912,12 +1902,129 @@ fn unpack_into(bytes: &[u8], dir: &Path) -> Result<String, String> {
         return Err(e);
     }
     std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    Ok(text)
+    Ok((text, manifest.unwrap_or_default()))
 }
 
-/// Reads a field package's project, its relative paths resolved against `dir`.
+/// A missing manifest is normal for an old package; a damaged manifest leaves the map usable
+/// and gets a notice of its own.
+fn read_manifest(bytes: &[u8]) -> Vec<String> {
+    if bytes.len() <= MAX_MANIFEST
+        && let Ok(notes) = serde_json::from_slice::<Vec<String>>(bytes)
+        && notes.len() <= MAX_NOTICES + 1
+    {
+        return notes;
+    }
+    vec!["The field package's list of what stayed behind could not be read".into()]
+}
+
+/// Reads a field package with paths to its unpacked basemaps and photos. Absolute paths to
+/// photos stay usable after opening a recovery copy, which has no unpack directory of its own.
+/// References that cannot store an absolute path are left relative and reported on open. A package
+/// that went out from home has the rows it gives taken (`Project::given`), for
+/// `offline.keepRows` to keep on this device. What the project names is held within `reach` before
+/// anything it names is read ([`Project::from_import_json_within`]).
+pub(crate) fn project_in_within(
+    text: &str,
+    dir: &Path,
+    reach: crate::render::rustgis_tiles::address::Reach,
+) -> Result<(Project, crate::received::Named), String> {
+    let (mut project, named) = Project::from_import_json_within(text, Some(dir), reach)?;
+    let photos = std::path::absolute(dir.join(PHOTOS)).map_err(|e| e.to_string())?;
+    let mut relative = 0_usize;
+    // Photos from home that keep their names there, the unpack folder's name not being text.
+    let mut unshown = std::collections::HashSet::new();
+    // Photos from home the index lists that the package doesn't hold.
+    let mut absent = std::collections::HashSet::new();
+    if photos.is_dir() {
+        // A package from home names its photos where they are at home; its index says which entry
+        // each is.
+        let index = match unpacked_index(&photos, project.field_origin.as_ref().map_or("", |o| o.package.as_str())) {
+            Ok(index) => index,
+            Err(e) => {
+                project.read_notices.push((
+                    crate::project::ReadPart::Maps,
+                    crate::notice_text::NoticeText::format(
+                        "The field package's photo index couldn't be read ({reason}): its photos keep the names they have at home, which may not be on this device.",
+                        [("reason", e.into())],
+                    ),
+                ));
+                Default::default()
+            }
+        };
+        // An entry the index lists belongs to the home path it names, and to nothing else: a
+        // feature naming the entry itself isn't pointed at that photo. A streamed layer's copy for
+        // reference can: its rows are read after the photo names are given (`collect_photos` skips
+        // streamed layers), so a home row naming `photos/home-00001.jpg` isn't kept clear of them.
+        let listed: std::collections::HashSet<String> = index.keys().cloned().collect();
+        let at_home: std::collections::HashMap<String, String> = index.into_iter().map(|(entry, named)| (named, entry)).collect();
+        for map in &mut project.maps {
+            rewrite_photos(map, |path| {
+                if listed.contains(path) {
+                    return path.to_string();
+                }
+                // A return's photo is pointed at its unpacked file by its full path, or by its entry,
+                // relative to the package, where the unpack folder's name can't be held as text. One
+                // named where it is at home is pointed there by its full path only: otherwise it
+                // keeps its name at home, so the way back can't take its name here for an edit.
+                let (named, entry) = (path, at_home.get(path).map_or(path, String::as_str));
+                if let Some(name) = entry.strip_prefix("photos/").filter(|name| plain_file(name)) {
+                    let file = photos.join(name);
+                    // A photo the index lists that isn't there: the feature keeps its name at home.
+                    if named != entry && !file.is_file() {
+                        absent.insert(named.to_string());
+                    }
+                    if file.is_file() {
+                        if let Some(path) = file.to_str() {
+                            return path.to_string();
+                        }
+                        if named != entry {
+                            unshown.insert(named.to_string());
+                            return named.to_string();
+                        }
+                        relative += 1;
+                    }
+                }
+                named.to_string()
+            });
+        }
+    }
+    // The rows as given, taken (sharing them) for `offline.keepRows` to keep, when this package
+    // went out from home: a return opened here keeps none.
+    project.given = super::field_changes::GivenRows::in_package(dir, &project).map(std::sync::Arc::new);
+    if !absent.is_empty() {
+        project.read_notices.push((
+            crate::project::ReadPart::Maps,
+            crate::notice_text::NoticeText::format(
+                "{count} photo(s) the field package lists aren't in it: their features keep the names they have at home, which may not be on this device.",
+                [("count", absent.len().to_string().into())],
+            ),
+        ));
+    }
+    if !unshown.is_empty() {
+        project.read_notices.push((
+            crate::project::ReadPart::Maps,
+            crate::notice_text::NoticeText::format(
+                "{count} photo(s) the field package brought from home keep the names they have there, because the unpack folder is not UTF-8: they don't show on this device.",
+                [("count", unshown.len().to_string().into())],
+            ),
+        ));
+    }
+    if relative > 0 {
+        project.read_notices.push((
+            crate::project::ReadPart::Maps,
+            crate::notice_text::NoticeText::format(
+                "{count} unpacked field photo reference(s) kept their relative paths because the unpack folder is not UTF-8. They may stop resolving after Save As or recovery.",
+                [("count", relative.to_string().into())],
+            ),
+        ));
+    }
+    Ok((project, named))
+}
+
+/// [`project_in_within`] for a package of the user's own.
+#[cfg(test)]
 pub(crate) fn project_in(text: &str, dir: &Path) -> Result<Project, String> {
-    Project::from_import_json(text, Some(dir))
+    project_in_within(text, dir, crate::render::rustgis_tiles::address::Reach::Local).map(|(p, _)| p)
 }
 
 /// Removes the offline areas past the first `had` of this project: those a field package just made,
@@ -961,6 +2068,7 @@ pub(crate) fn packaged(path: &str, area: &str, bytes: usize) -> Value {
 #[path = "field_audit_tests.rs"]
 mod audit;
 
+#[expect(clippy::disallowed_methods, reason = "a thread the system refuses fails the test, as it should")]
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -992,6 +2100,167 @@ mod tests {
         Session::new(crate::sample::world_project())
     }
 
+    thread_local! {
+        pub(super) static UNPACKED: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    }
+
+    /// Runs `f` with the unpacked limit of a package at `most` on this thread; put back after.
+    fn with_unpacked<T>(most: u64, f: impl FnOnce() -> T) -> T {
+        struct Restore;
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                UNPACKED.with(|m| m.set(None));
+            }
+        }
+        UNPACKED.with(|m| m.set(Some(most)));
+        let _restore = Restore;
+        f()
+    }
+
+    /// Photos the map needs the room of stay home, and that is said: a package that fit without
+    /// them still goes out.
+    #[test]
+    fn photos_the_map_needs_the_room_of_stay_home() {
+        let temp = Temp::new("photo-room");
+        let mut home = sample();
+        home.path = Some(temp.path().join("home.rgis"));
+        let cities = layer(&home, "Cities");
+        home.run("edit.addField", &json!({"layer": cities, "name": "photos", "type": "text"})).unwrap();
+        let area = json!({"name": "Room", "extent": [-180.0, -85.0, 180.0, 85.0]});
+        let map_bytes = |bytes: &[u8]| {
+            rustgis_data::zip::read(bytes).unwrap().into_iter().find(|(n, _)| n.ends_with(".rgis")).map(|(_, b)| b.len() as u64).unwrap()
+        };
+        let json = map_bytes(&package(&mut home, &area).unwrap().1);
+        // A photo that fits the budget for archives and photos (half the limit), but not beside the map.
+        let photo = temp.path().join("big.jpg");
+        std::fs::write(&photo, vec![0u8; (json * 6 / 10) as usize]).unwrap();
+        home.run("edit.setValue", &json!({"layer": cities, "row": 0, "field": "photos", "value": photo.display().to_string()})).unwrap();
+        let mark = home.notice_mark();
+        let out = with_unpacked(json * 14 / 10, || package(&mut home, &json!({"name": "Room"}))).unwrap().1;
+        let entries = rustgis_data::zip::read(&out).unwrap();
+        assert!(entries.iter().all(|(n, _)| !n.starts_with("photos/")));
+        let said: Vec<String> = home.notices_since(mark).iter().map(|n| n.text.clone()).collect();
+        assert!(said.iter().any(|t| t.starts_with("1 photo(s) stayed home: the map needed")), "{said:?}");
+        // With room for both, it goes.
+        let out = package(&mut home, &json!({"name": "Room"})).unwrap().1;
+        assert!(rustgis_data::zip::read(&out).unwrap().iter().any(|(n, _)| n == "photos/home-00001.jpg"));
+    }
+
+    #[test]
+    fn companions_do_not_reduce_the_project_json_limit() {
+        crate::project::with_max_bytes(1024, || {
+            assert_eq!(project_room(128), 1024);
+            assert_eq!(project_room(MOST_UNPACKED as u64 - 64), 64);
+            assert_eq!(project_room(MOST_UNPACKED as u64 + 1), 0);
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_photo_is_a_sender_error_and_a_receiver_notice() {
+        let temp = Temp::new("unreadable-photo");
+        let path = temp.path().join("unreadable.jpg");
+        std::os::unix::fs::symlink("unreadable.jpg", &path).unwrap();
+        let mut home = sample();
+        let (_, bytes) = package(&mut home, &json!({"name":"Site", "extent":[-180, -85, 180, 85]})).unwrap();
+        let dir = temp.path().join("out");
+        let (text, _) = unpack_into(&bytes, &dir).unwrap();
+        let mut crew = Session::new(project_in(&text, &dir).unwrap());
+        crew.run("edit.addField", &json!({"layer":"Cities", "name":"photos", "type":"text"})).unwrap();
+        crew.run("edit.setValue", &json!({"layer":"Cities", "row":0, "field":"photos", "value":path})).unwrap();
+
+        let mark = crew.notice_mark();
+        let (_, bytes) = package(&mut crew, &Value::Null).unwrap();
+        let expected = "1 photo(s) couldn't be put in the field package";
+        assert_eq!(crew.notices_since(mark).iter().filter(|n| n.error && n.text.contains(expected)).count(), 1);
+        let (_, losses) = unpack_into(&bytes, &temp.path().join("back")).unwrap();
+        assert!(losses.iter().any(|note| note.contains(expected)));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn stream_budget_is_in_bytes_on_a_constrained_host() {
+        const TEST: &str = "cmd::field::tests::stream_budget_is_in_bytes_on_a_constrained_host";
+        const CHILD: &str = "RUSTGIS_TEST_FIELD_BUDGET";
+        if std::env::var_os(CHILD).is_some() {
+            // A 256 MiB host gives the job 64 MiB, and the package has room for it.
+            assert_eq!(stream_budget(256 << 20), 64 << 20);
+            assert_eq!(stream_budget(32 << 20), 16 << 20);
+            return;
+        }
+        // The memory override is read once per process. Keep it out of concurrent tests.
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", TEST])
+            .env(CHILD, "1")
+            .env(rustgis_data::memory::OVERRIDE, (256 << 20).to_string())
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stdout));
+        assert!(String::from_utf8_lossy(&result.stdout).contains("1 passed"));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn refused_field_export_leaves_the_destination_as_it_was() {
+        use crate::cmd::exports::{export_land, export_start};
+        let temp = Temp::new("refused");
+        let mut home = sample();
+        for existing in [false, true] {
+            let path = temp.path().join(format!("{existing}.rgisfield"));
+            if existing {
+                std::fs::write(&path, b"previous package").unwrap();
+            }
+            let params = json!({"path": path, "name": "Site", "extent": [-20, -40, 60, 40]});
+            let run = export_start(&mut home, "offline.package", &params).unwrap();
+            let started = run.started();
+            let wrote = run.run(&rustgis_analysis::control::Control::new());
+            assert!(wrote.is_ok());
+            home.run("map.rename", &json!({"name": format!("Changed {existing}")})).unwrap();
+            let err = export_land(&mut home, started, wrote).unwrap_err();
+            assert!(err.contains("the home project changed"), "{err}");
+            assert!(home.project.offline_areas.is_empty());
+            if existing {
+                assert_eq!(std::fs::read(&path).unwrap(), b"previous package");
+            } else {
+                assert!(!path.exists());
+            }
+            assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), usize::from(existing));
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn archive_losses_are_sender_errors_and_receiver_notices() {
+        use crate::cmd::exports::{export_land, export_start};
+        let temp = Temp::new("archive-loss");
+        for (background, write_succeeds) in [(false, true), (false, false), (true, true), (true, false)] {
+            let mut home = sample();
+            let missing = temp.path().join("missing.mbtiles");
+            home.map_mut().tiles.push(TileLayer::new("Unread", TileKind::MbTiles, missing.display().to_string()));
+            home.map_mut().tiles.push(TileLayer::new("Uploaded", TileKind::MbTiles, format!("{}site.mbtiles", rustgis_map::tiles::UPLOAD)));
+            let path = if write_succeeds { temp.path().join("site.rgisfield") } else { temp.path().join("missing/site.rgisfield") };
+            let mark = home.notice_mark();
+            let params = json!({"path": path, "name": "Site", "extent": [-20, -40, 60, 40]});
+            let result = if background {
+                let run = export_start(&mut home, "offline.package", &params).unwrap();
+                let started = run.started();
+                export_land(&mut home, started, run.run(&rustgis_analysis::control::Control::new()))
+            } else {
+                home.run("offline.package", &params)
+            };
+            assert_eq!(result.is_ok(), write_succeeds, "{result:?}");
+            for name in ["Unread", "Uploaded"] {
+                assert!(home.notices_since(mark).iter().any(|n| n.error && n.text.contains(name)));
+            }
+            if write_succeeds {
+                let (_, losses) = unpack_into(&std::fs::read(&path).unwrap(), &temp.path().join(format!("field-{background}"))).unwrap();
+                for name in ["Unread", "Uploaded"] {
+                    assert!(losses.iter().any(|n| n.contains(name)));
+                }
+            }
+        }
+    }
+
     #[test]
     fn a_map_packaged_for_the_field_opens_with_its_basemap_and_comes_from_an_offline_area() {
         let temp = Temp::new("package");
@@ -1014,11 +2283,11 @@ mod tests {
         // The package: the project, the archive under basemaps/, a README.
         let entries = rustgis_data::zip::read(&bytes).unwrap();
         let names: Vec<&str> = entries.iter().map(|(n, _)| n.as_str()).collect();
-        assert_eq!(names, ["Survey.rgis", "basemaps/site.mbtiles", "README.txt"]);
+        assert_eq!(names, ["Survey.rgis", "basemaps/site.mbtiles", "README.txt", LEFT_BEHIND, crate::cmd::field_changes::GIVEN]);
         assert_eq!(entries[1].1, b"stand-in archive bytes");
         // Unpacked and read: one map, the area's, its features in it, its basemap read from beside it.
         let into = temp.path().join("unpacked");
-        let text = unpack_into(&bytes, &into).unwrap();
+        let text = unpack_into(&bytes, &into).unwrap().0;
         let project = project_in(&text, &into).unwrap();
         assert_eq!(project.maps.len(), 1);
         let map = &project.maps[0];
@@ -1033,6 +2302,121 @@ mod tests {
         assert_eq!(again, temp.path().join("unpacked 2"));
         unpack_into(&bytes, &again).unwrap();
         assert!(into.join("basemaps/site.mbtiles").is_file() && again.join("basemaps/site.mbtiles").is_file());
+    }
+
+    #[test]
+    fn field_package_carries_streamed_features_after_the_source_is_gone() {
+        let temp = Temp::new("stream");
+        let source = temp.path().join("places.gpkg");
+        let mut seed = Session::new(Project::default());
+        let mut places = rustgis_data::Dataset::new("Places", rustgis_data::GeometryType::Point, vec![]);
+        places.crs = rustgis_data::raster::Crs::from_epsg(4326);
+        for x in [1.0, 10.0] {
+            places.push(Some(rustgis_data::Geometry::Point(rustgis_data::Coord::new(x, 1.0))), vec![]);
+        }
+        let id = seed.map_mut().add_dataset(places.clone());
+        seed.run("share.exportLayer", &json!({"layer": id, "path": source})).unwrap();
+
+        let mut home = Session::new(Project::default());
+        home.run("layer.addData", &json!({"name": "Streamed", "path": source, "layer": "Places", "stream": true})).unwrap();
+        assert!(home.map().layer_by_name("Streamed").unwrap().is_streamed());
+        home.map_mut().add_dataset(places);
+        let mark = home.notice_mark();
+        let extent = rustgis_data::Extent::new(0.0, 0.0, 2.0, 2.0);
+        let mut oversized = home.map().clone();
+        let mut omissions = rustgis_data::loss::Notes::new();
+        assert!(copy_streams(&mut oversized, extent, 0, &mut omissions).unwrap().is_empty());
+        assert!(oversized.layer_by_name("Streamed").is_none());
+        assert!(omissions.iter().any(|n| n.contains("1 feature(s) in the offline area") && n.contains("budget")), "{omissions:?}");
+
+        let (_, bytes) = package(&mut home, &json!({"name": "Site", "extent": [0, 0, 2, 2]})).unwrap();
+        assert!(home.notices_since(mark).iter().any(|n| n.text.contains("copied for reference")));
+        let stem = temp.path().file_name().unwrap().to_str().unwrap();
+        let path = temp.path().join(format!("{stem}.rgisfield"));
+        std::fs::write(&path, bytes).unwrap();
+        let _unpacked = Temp(unpack_dir(stem).unwrap());
+        let mut crew = Session::new(Project::default());
+        let held = source.with_extension("held");
+        // Hide the original source before opening on the receiving session. SQLite may
+        // keep the file open on Windows, so drop the live session and use its saved state.
+        let home_text = serde_json::to_string(&home.project).unwrap();
+        drop(oversized);
+        drop(home);
+        std::fs::rename(&source, &held).unwrap();
+        let mark = crew.notice_mark();
+        crew.run("project.open", &json!({"path": path})).unwrap();
+        let copy = crew.map().layer_by_name("Streamed").unwrap();
+        assert_eq!(copy.dataset.features.len(), 1, "the crew should have the in-area feature");
+        assert!(!copy.is_streamed());
+        assert!(crew.notices_since(mark).iter().any(|n| n.text.contains("copied for reference")));
+        assert!(crew.notices_since(mark).iter().all(|n| !n.text.contains("Made the offline area")));
+
+        std::fs::rename(&held, &source).unwrap();
+        let mut home = Session::new(Project::from_json(&home_text).unwrap());
+        crew.run("edit.addFeature", &json!({"layer":"Streamed", "geometry":{"type":"Point", "coordinates":[1.5, 1.5]}})).unwrap();
+        let photo = temp.path().join("reference.jpg");
+        let shared_photo = temp.path().join("shared.jpg");
+        std::fs::write(&photo, b"reference photo").unwrap();
+        std::fs::write(&shared_photo, b"shared photo").unwrap();
+        crew.run("edit.addField", &json!({"layer": "Streamed", "name": "photos", "type": "text"})).unwrap();
+        let named = format!("{}; {}", photo.display(), shared_photo.display());
+        crew.run("edit.setValue", &json!({"layer": "Streamed", "row": 0, "field": "photos", "value": named})).unwrap();
+        crew.run("edit.addField", &json!({"layer": "Places", "name": "photos", "type": "text"})).unwrap();
+        crew.run("edit.setValue", &json!({"layer": "Places", "row": 0, "field": "photos", "value": shared_photo})).unwrap();
+        home.path = Some(temp.path().join("home.rgis"));
+        let (_, bytes) = package(&mut crew, &Value::Null).unwrap();
+        assert!(rustgis_data::zip::read(&bytes).unwrap().iter().any(|(name, _)| name == "photos/reference.jpg"));
+        std::fs::remove_file(&photo).unwrap();
+        std::fs::remove_file(&shared_photo).unwrap();
+        let returned = temp.path().join("returned.rgisfield");
+        std::fs::write(&returned, bytes).unwrap();
+        let mark = home.notice_mark();
+        let done = home.run("offline.bringBack", &json!({"path": returned})).unwrap();
+        assert_eq!(done["added"], 0);
+        assert_eq!(done["photos"], 1);
+        let photos = temp.path().join("Site photos");
+        assert!(!photos.join("reference.jpg").exists());
+        assert_eq!(std::fs::read(photos.join("shared.jpg")).unwrap(), b"shared photo");
+        assert!(home.notices_since(mark).iter().any(|n| n.text.contains("Bring Back skipped 1 photo")));
+        assert!(home.notices_since(mark).iter().any(|n| n.text.contains("Bring Back skipped 1 layer")));
+        assert!(home.map().layer_by_name("Streamed").unwrap().is_streamed());
+    }
+
+    /// A same-length rewrite can move a point into the area without invalidating its byte offset.
+    #[test]
+    fn field_package_reports_a_streamed_geojson_changed_since_opening() {
+        let temp = Temp::new("changed-geojson");
+        let source = temp.path().join("places.geojson");
+        let write_point = |x| {
+            let data = json!({
+                "type": "FeatureCollection",
+                "features": [{"type": "Feature", "properties": {}, "geometry": {"type": "Point", "coordinates": [x, 1]}}],
+            });
+            std::fs::write(&source, data.to_string()).unwrap();
+        };
+        write_point(9);
+        let mut home = Session::new(Project::default());
+        home.run("layer.addData", &json!({"name": "Places", "path": source, "stream": true})).unwrap();
+        assert!(home.map().layer_by_name("Places").unwrap().is_streamed());
+
+        let modified = std::fs::metadata(&source).unwrap().modified().unwrap();
+        write_point(1);
+        // Give the rewrite a distinct timestamp even on filesystems with coarse timestamps.
+        std::fs::File::options().write(true).open(&source).unwrap().set_modified(modified + std::time::Duration::from_secs(4)).unwrap();
+
+        let mark = home.notice_mark();
+        let (_, bytes) = package(&mut home, &json!({"name": "Site", "extent": [0, 0, 2, 2]})).unwrap();
+        let into = temp.path().join("unpacked");
+        let (text, notices) = unpack_into(&bytes, &into).unwrap();
+        let project = project_in(&text, &into).unwrap();
+        assert!(project.maps[0].layer_by_name("Places").is_none(), "the stale index included an empty reference layer");
+        let notice = |text: &str| {
+            text.contains("Places")
+                && text.contains("1 streamed layer")
+                && text.contains("changed on disk since it was opened. Reopen the layer")
+        };
+        assert!(notices.iter().any(|n| notice(n)), "{notices:?}");
+        assert!(home.notices_since(mark).iter().any(|n| notice(&n.text)));
     }
 
     #[test]
@@ -1062,7 +2446,7 @@ mod tests {
         let names: Vec<String> = rustgis_data::zip::read(&bytes).unwrap().into_iter().map(|(n, _)| n).collect();
         assert!(names.contains(&"basemaps/site_a_b__.mbtiles".to_string()), "{names:?}");
         let into = temp.path().join("unpacked");
-        let project = project_in(&unpack_into(&bytes, &into).unwrap(), &into).unwrap();
+        let project = project_in(&unpack_into(&bytes, &into).unwrap().0, &into).unwrap();
         assert!(project.tables.is_empty() && project.folders.is_empty() && project.offline_areas.is_empty());
         assert_eq!(project.maps.len(), 1);
         let base = project.maps[0].tiles.iter().find(|t| t.name == "Site").unwrap();
@@ -1120,7 +2504,9 @@ mod tests {
         s.map_mut().layers.retain(|l| !l.is_raster());
         s.map_mut().tiles.push(TileLayer::new("Base", TileKind::PmTiles, archive.display().to_string()));
         let mark = s.notice_mark();
-        package(&mut s, &json!({"name": "Clean"})).unwrap();
+        let (_, clean) = package(&mut s, &json!({"name": "Clean", "extent": [-180, -90, 180, 90]})).unwrap();
+        let (_, clean_notes) = unpack_into(&clean, &temp.path().join("clean")).unwrap();
+        assert!(clean_notes.is_empty(), "{clean_notes:?}");
         let said: Vec<String> = s.notices_since(mark).iter().map(|n| n.text.clone()).collect();
         assert!(said.iter().all(|t| !t.contains("left out") && !t.contains("from the web") && !t.contains("couldn't be put")), "{said:?}");
         // An archive that can't be read, and a raster layer: each said.
@@ -1134,7 +2520,10 @@ mod tests {
         assert!(s.map().layers.iter().any(|l| l.is_raster()));
         s.map_mut().tiles.push(TileLayer::new("Gone", TileKind::MbTiles, temp.path().join("gone.mbtiles").display().to_string()));
         let mark = s.notice_mark();
-        package(&mut s, &json!({"name": "Lossy"})).unwrap();
+        let (_, lossy) = package(&mut s, &json!({"name": "Lossy"})).unwrap();
+        let (_, losses) = unpack_into(&lossy, &temp.path().join("lossy")).unwrap();
+        assert!(losses.iter().any(|t| t.contains("couldn't be put") && t.contains("Gone")));
+        assert!(losses.iter().any(|t| t.contains("raster layer(s) were left out")));
         let said: Vec<String> = s.notices_since(mark).iter().map(|n| n.text.clone()).collect();
         assert!(said.iter().any(|t| t.contains("couldn't be put") && t.contains("Gone")), "{said:?}");
         assert!(said.iter().any(|t| t.contains("raster layer(s) were left out")), "{said:?}");
@@ -1197,11 +2586,22 @@ mod tests {
         assert_eq!(entries[0].0, "Back.rgis");
     }
 
-    /// What a new package of `home`'s only area does for a phone's copy: its return check is the area's
-    /// as it is now, as a package made after the last Bring Back has.
+    /// What a new package of `home`'s only area does for a phone's copy: an identity not brought
+    /// back yet, and the area's return check as it is now. This device keeps no rows for that
+    /// identity, so it goes back as a whole map, compared with the area as last synced.
     fn given_a_new_package(home: &Session, field: &mut Session) {
         let held = home.project.offline_areas[0].generation.clone();
-        field.project.field_origin.as_mut().unwrap().generation = held;
+        let origin = field.project.field_origin.as_mut().unwrap();
+        origin.generation = held;
+        origin.package = crate::project::field_id().unwrap();
+    }
+
+    /// A session of a field project just read from its package, its given rows kept as the app
+    /// keeps them once it opens.
+    fn opened(project: Project) -> Session {
+        let mut s = Session::new(project);
+        s.run("offline.keepRows", &Value::Null).unwrap();
+        s
     }
 
     /// Layer `name`'s id in the active map.
@@ -1215,6 +2615,59 @@ mod tests {
         l.dataset.value(row, l.dataset.field_index(field).unwrap()).to_string()
     }
 
+    /// A package names the unpacked photo by absolute path so it can be saved or recovered elsewhere.
+    #[test]
+    fn field_photo_fixture_resolves_to_the_unpacked_file() {
+        let temp = Temp::new("field-photo-fixture");
+        let relative = "photos/site.jpg";
+        let archive = rustgis_data::zip::write(&[
+            ("Survey.rgis".into(), include_bytes!("../../../../schema/fixtures/field_photos.rgis").to_vec()),
+            (relative.into(), b"photo bytes".to_vec()),
+        ])
+        .unwrap();
+        let photo_notices = |project: &mut Project| {
+            project
+                .take_read_notices(&[crate::project::ReadPart::Maps])
+                .iter()
+                .map(crate::notice_text::NoticeText::english)
+                .filter(|notice| notice.contains("unpacked field photo reference"))
+                .collect::<Vec<_>>()
+        };
+        let unpacked = temp.path().join("unpacked");
+        let (text, _) = unpack_into(&archive, &unpacked).unwrap();
+        let mut project = project_in(&text, &unpacked).unwrap();
+        assert!(photo_notices(&mut project).is_empty());
+        let photo = unpacked.join(relative);
+        assert_eq!(Path::new(&value(&Session::new(project), "Sites", 0, "photos")), photo.as_path());
+        assert_eq!(std::fs::read(photo).unwrap(), b"photo bytes");
+
+        // A folder whose name isn't UTF-8. Apple's APFS refuses such a name ("Illegal byte
+        // sequence"), so this part runs on other Unix systems.
+        #[cfg(all(unix, not(target_vendor = "apple")))]
+        {
+            use std::os::unix::ffi::OsStrExt as _;
+            let unpacked = temp.path().join(std::ffi::OsStr::from_bytes(b"non-utf8-\xff"));
+            // Where the file system allows such a name: macOS's refuses one that isn't UTF-8
+            // (EILSEQ, 92 there). Any other failure to make or remove the folder fails the test.
+            let allowed = match std::fs::create_dir(&unpacked) {
+                Ok(()) => {
+                    std::fs::remove_dir(&unpacked).unwrap();
+                    true
+                }
+                Err(e) if cfg!(target_os = "macos") && e.raw_os_error() == Some(92) => false,
+                Err(e) => panic!("{}: {e}", unpacked.display()),
+            };
+            if allowed {
+                let (text, _) = unpack_into(&archive, &unpacked).unwrap();
+                let mut project = project_in(&text, &unpacked).unwrap();
+                let notices = photo_notices(&mut project);
+                assert_eq!(notices.len(), 1);
+                assert!(notices[0].starts_with("1 unpacked field photo reference"));
+                assert_eq!(value(&Session::new(project), "Sites", 0, "photos"), relative);
+            }
+        }
+    }
+
     #[test]
     fn the_fields_edits_and_photos_come_back_to_the_map_they_were_packaged_from() {
         let temp = Temp::new("round-trip");
@@ -1223,8 +2676,8 @@ mod tests {
         let (_, out) = package(&mut home, &json!({"name": "Trip", "extent": [-20.0, -40.0, 60.0, 40.0]})).unwrap();
         // In the field: the package opened, a city renamed, one added, one deleted, a photo taken.
         let unpacked = temp.path().join("field");
-        let text = unpack_into(&out, &unpacked).unwrap();
-        let mut field = Session::new(project_in(&text, &unpacked).unwrap());
+        let text = unpack_into(&out, &unpacked).unwrap().0;
+        let mut field = opened(project_in(&text, &unpacked).unwrap());
         // As `project.open` marks a project opened from a field package.
         field.opened_package = Some(temp.path().join("sent.rgisfield"));
         assert_eq!(field.map().name, "Trip (offline)");
@@ -1275,7 +2728,7 @@ mod tests {
         assert!(said.iter().any(|t| t.contains("Brought the field's edits back") && t.contains("1 photo(s)")), "{said:?}");
         // The same package brought back again is refused: no feature twice.
         let again = home.run("offline.bringBack", &json!({"path": sent.display().to_string()})).unwrap_err();
-        assert!(again.contains("out of date"), "{again}");
+        assert!(again.contains("brought back to offline area 'Trip' already"), "{again}");
         assert_eq!(home.map().layer(home_cities).unwrap().dataset.features.len(), before);
         // A package for another home is refused before looking up an area by name.
         let mut other = sample();
@@ -1296,15 +2749,23 @@ mod tests {
         std::fs::write(&picture, b"first").unwrap();
         let named = format!("{};{}", secret.display(), picture.display());
         home.run("edit.setValue", &json!({"layer": cities, "row": 0, "field": "photos", "value": named})).unwrap();
-        // Going out: no photos, whatever the features name.
+        // Going out: the picture, under a plain name; the text file is said and stays home.
+        let mark = home.notice_mark();
         let (_, out) = package(&mut home, &json!({"name": "Pics", "extent": [-180.0, -85.0, 180.0, 85.0]})).unwrap();
-        assert!(rustgis_data::zip::read(&out).unwrap().iter().all(|(n, _)| !n.starts_with("photos/")));
+        let photos: Vec<String> =
+            rustgis_data::zip::read(&out).unwrap().into_iter().map(|(n, _)| n).filter(|n| n.starts_with("photos/") && n != INDEX).collect();
+        assert_eq!(photos, ["photos/home-00001.jpg"]);
+        let said: Vec<String> = home.notices_since(mark).iter().map(|n| n.text.clone()).collect();
+        assert!(said.iter().any(|t| t.starts_with("1 file(s) a photos field names") && t.contains("notes.txt")), "{said:?}");
         // Coming back: the picture only, under a plain name; the text file stays named as it was.
         let unpacked = temp.path().join("field");
-        let text = unpack_into(&out, &unpacked).unwrap();
-        let mut field = Session::new(project_in(&text, &unpacked).unwrap());
+        let text = unpack_into(&out, &unpacked).unwrap().0;
+        let mut field = opened(project_in(&text, &unpacked).unwrap());
         // As `project.open` marks a project opened from a field package.
         field.opened_package = Some(temp.path().join("sent.rgisfield"));
+        // The field names the photos again, in another order: a change it brings back.
+        let reordered = format!("{};{}", picture.display(), secret.display());
+        field.run("edit.setValue", &json!({"layer": cities, "row": 0, "field": "photos", "value": reordered})).unwrap();
         let back = |field: &mut Session| package(field, &Value::Null).unwrap().1;
         let entries = rustgis_data::zip::read(&back(&mut field)).unwrap();
         let photos: Vec<&str> = entries.iter().map(|(n, _)| n.as_str()).filter(|n| n.starts_with("photos/") && *n != INDEX).collect();
@@ -1344,16 +2805,17 @@ mod tests {
         home.run("edit.setValue", &json!({"layer": cities, "row": 1, "field": "photos", "value": gif.display().to_string()})).unwrap();
         let (_, out) = package(&mut home, &json!({"name": "Here", "extent": [-180.0, -85.0, 180.0, 85.0]})).unwrap();
         let unpacked = temp.path().join("field");
-        let text = unpack_into(&out, &unpacked).unwrap();
-        let mut field = Session::new(project_in(&text, &unpacked).unwrap());
+        let text = unpack_into(&out, &unpacked).unwrap().0;
+        let mut field = opened(project_in(&text, &unpacked).unwrap());
         field.opened_package = Some(temp.path().join("sent.rgisfield"));
-        // Sent back with no edit: the picture goes in, listed with its path; the gif is said.
+        // Sent back with no edit: the picture, brought from home, isn't carried back; the gif is
+        // said.
         let mark = field.notice_mark();
         let (_, back) = package(&mut field, &Value::Null).unwrap();
         let said: Vec<String> = field.notices_since(mark).iter().map(|n| n.text.clone()).collect();
         assert!(said.iter().any(|t| t.contains("only pictures go") && t.contains("b.gif")), "{said:?}");
         let entries = rustgis_data::zip::read(&back).unwrap();
-        assert!(entries.iter().any(|(n, b)| n == INDEX && String::from_utf8_lossy(b).contains(&*photo.display().to_string())));
+        assert!(entries.iter().all(|(n, _)| !n.starts_with("photos/")));
         // Brought back here: the photo is where it was, so nothing changed and nothing is copied.
         let sent = temp.path().join("back.rgisfield");
         std::fs::write(&sent, &back).unwrap();
@@ -1361,6 +2823,398 @@ mod tests {
         assert_eq!((done["updated"].as_u64(), done["conflicts"].as_u64()), (Some(0), Some(0)), "{done}");
         assert_eq!(value(&home, "Cities", 0, "photos"), photo.display().to_string());
         assert!(!temp.path().join("Here photos").join("a.jpg").exists());
+    }
+
+    /// A photo named at home goes out with its feature, and comes back to the path it has at home:
+    /// an edit to its feature's photos, or the feature's deletion, is no conflict and copies
+    /// nothing. Photos the package can't carry are counted, going out.
+    #[test]
+    fn photos_named_at_home_go_out_and_come_back_to_their_own_paths() {
+        let temp = Temp::new("home-photos");
+        let mut home = sample();
+        home.path = Some(temp.path().join("home.rgis"));
+        let cities = layer(&home, "Cities");
+        home.run("edit.addField", &json!({"layer": cities, "name": "photos", "type": "text"})).unwrap();
+        let (kept, dropped) = (temp.path().join("kept.jpg"), temp.path().join("dropped.jpg"));
+        std::fs::write(&kept, b"kept at home").unwrap();
+        std::fs::write(&dropped, b"of a feature deleted in the field").unwrap();
+        let missing = temp.path().join("not-here.jpg");
+        let set = |s: &mut Session, row: usize, text: String| {
+            s.run("edit.setValue", &json!({"layer": cities, "row": row, "field": "photos", "value": text})).unwrap();
+        };
+        set(&mut home, 0, kept.display().to_string());
+        set(&mut home, 1, dropped.display().to_string());
+        set(&mut home, 2, format!("{};relative.jpg", missing.display()));
+        let (ids, before) = {
+            let f = &home.map().layer(cities).unwrap().dataset.features;
+            ([f[0].id, f[1].id], f.len())
+        };
+        let mark = home.notice_mark();
+        let (_, out) = package(&mut home, &json!({"name": "Away", "extent": [-180.0, -85.0, 180.0, 85.0]})).unwrap();
+        let entries = rustgis_data::zip::read(&out).unwrap();
+        assert!(entries.iter().any(|(n, b)| n == "photos/home-00001.jpg" && b == b"kept at home"));
+        assert!(entries.iter().any(|(n, b)| n == "photos/home-00002.jpg" && b == b"of a feature deleted in the field"));
+        // The two named that aren't files here (one by no full path) are counted, for the sender
+        // and the crew.
+        let expected = "2 photo(s) a photos field names aren't files on this computer by their full path";
+        let said: Vec<String> = home.notices_since(mark).iter().map(|n| n.text.clone()).collect();
+        assert_eq!(said.iter().filter(|t| t.starts_with(expected) && t.contains("relative.jpg")).count(), 1, "{said:?}");
+        let unpacked = temp.path().join("field");
+        let (text, losses) = unpack_into(&out, &unpacked).unwrap();
+        assert!(losses.iter().any(|t| t.starts_with(expected)), "{losses:?}");
+        let mut field = opened(project_in(&text, &unpacked).unwrap());
+        field.opened_package = Some(temp.path().join("sent.rgisfield"));
+        let there = unpacked.join("photos").join("home-00001.jpg");
+        assert_eq!(Path::new(&value(&field, "Cities", 0, "photos")), there.as_path());
+        // In the field: a photo added to the first feature, the second feature deleted.
+        let taken = temp.path().join("photo-9.jpg");
+        std::fs::write(&taken, b"taken in the field").unwrap();
+        set(&mut field, 0, format!("{};{}", there.display(), taken.display()));
+        field.run("select.rows", &json!({"layer": cities, "rows": [1]})).unwrap();
+        field.run("edit.delete", &Value::Null).unwrap();
+        let mark = field.notice_mark();
+        let (_, back) = package(&mut field, &Value::Null).unwrap();
+        // The two photos that never went out aren't here either, and that is said.
+        let said: Vec<String> = field.notices_since(mark).iter().map(|n| n.text.clone()).collect();
+        assert!(said.iter().any(|t| t.starts_with("2 photo(s) a photos field names aren't on this device")), "{said:?}");
+        // Only the field's photo goes back: home has its own.
+        let carried: Vec<String> = rustgis_data::zip::read(&back)
+            .unwrap()
+            .into_iter()
+            .map(|(n, _)| n)
+            .filter(|n| n.starts_with("photos/") && n != INDEX)
+            .collect();
+        assert_eq!(carried, ["photos/photo-9.jpg"]);
+        std::fs::remove_file(&taken).unwrap();
+        let sent = temp.path().join("back.rgisfield");
+        std::fs::write(&sent, &back).unwrap();
+        let done = home.run("offline.bringBack", &json!({"path": sent.display().to_string()})).unwrap();
+        assert_eq!(
+            (done["updated"].as_u64(), done["deleted"].as_u64(), done["conflicts"].as_u64(), done["kept"].as_u64()),
+            (Some(1), Some(1), Some(0), Some(0)),
+            "{done}"
+        );
+        let f = &home.map().layer(cities).unwrap().dataset.features;
+        assert_eq!(f.len(), before - 1);
+        assert!(f.iter().all(|r| r.id != ids[1]));
+        // The home photo keeps its own path; only the field's is copied in.
+        let row = f.iter().position(|r| r.id == ids[0]).unwrap();
+        let copied = temp.path().join("Away photos").join("photo-9.jpg");
+        assert_eq!(value(&home, "Cities", row, "photos"), format!("{};{}", kept.display(), copied.display()));
+        assert_eq!(std::fs::read(&copied).unwrap(), b"taken in the field");
+        assert!(!temp.path().join("Away photos").join("kept.jpg").exists());
+        assert!(home.project.offline_areas[0].conflicts.is_empty());
+    }
+
+    /// A streamed layer's photos aren't packed with the home photos: its copy for reference (or
+    /// its absence) decides what goes, and its photos are counted as staying home.
+    #[test]
+    fn a_streamed_layers_photos_stay_home_and_are_counted() {
+        let temp = Temp::new("stream-photos");
+        let photo = temp.path().join("site.jpg");
+        std::fs::write(&photo, b"a streamed layer's photo").unwrap();
+        let source = temp.path().join("sites.gpkg");
+        let mut seed = Session::new(Project::default());
+        let fields = vec![rustgis_data::Field::new("photos", rustgis_data::FieldType::Text)];
+        let mut sites = rustgis_data::Dataset::new("Sites", rustgis_data::GeometryType::Point, fields);
+        sites.crs = rustgis_data::raster::Crs::from_epsg(4326);
+        let point = rustgis_data::Geometry::Point(rustgis_data::Coord::new(1.0, 1.0));
+        sites.push(Some(point), vec![rustgis_data::Value::Text(photo.display().to_string())]);
+        let id = seed.map_mut().add_dataset(sites);
+        seed.run("share.exportLayer", &json!({"layer": id, "path": source})).unwrap();
+        let mut home = Session::new(Project::default());
+        home.path = Some(temp.path().join("home.rgis"));
+        home.run("layer.addData", &json!({"name": "Streamed", "path": source, "layer": "Sites", "stream": true})).unwrap();
+        assert!(home.map().layer_by_name("Streamed").unwrap().is_streamed());
+        // The rows a drawn view has read from the source, as the area's map may hold them.
+        let streamed = home.map_mut().layers.iter_mut().find(|l| l.name == "Streamed").unwrap();
+        let point = rustgis_data::Geometry::Point(rustgis_data::Coord::new(1.0, 1.0));
+        let fi = streamed.dataset.field_index("photos").unwrap();
+        let mut values = vec![rustgis_data::Value::Null; streamed.dataset.fields.len()];
+        values[fi] = rustgis_data::Value::Text(photo.display().to_string());
+        streamed.dataset.push(Some(point), values);
+        let mut budget = u64::MAX;
+        assert!(collect_photos(home.map(), &mut budget, usize::MAX).unwrap().entries.is_empty());
+        let mark = home.notice_mark();
+        let (_, out) = package(&mut home, &json!({"name": "Streams", "extent": [0, 0, 2, 2]})).unwrap();
+        assert!(rustgis_data::zip::read(&out).unwrap().iter().all(|(n, _)| !n.starts_with("photos/")));
+        let said: Vec<String> = home.notices_since(mark).iter().map(|n| n.text.clone()).collect();
+        assert!(said.iter().any(|t| t.starts_with("1 photo reference(s) of layer(s) copied for reference stayed home")), "{said:?}");
+    }
+
+    /// Coming back, a photo whose path holds a line break isn't carried (the index couldn't hold
+    /// it), and that is said; one beside it goes.
+    #[cfg(unix)]
+    #[test]
+    fn a_photo_named_with_a_line_break_stays_on_the_phone_and_is_said() {
+        let temp = Temp::new("newline-photo");
+        let mut home = sample();
+        home.path = Some(temp.path().join("home.rgis"));
+        let (_, out) = package(&mut home, &json!({"name": "Break", "extent": [-180.0, -85.0, 180.0, 85.0]})).unwrap();
+        let unpacked = temp.path().join("field");
+        let text = unpack_into(&out, &unpacked).unwrap().0;
+        let mut field = opened(project_in(&text, &unpacked).unwrap());
+        field.opened_package = Some(temp.path().join("sent.rgisfield"));
+        let cities = layer(&field, "Cities");
+        let (odd, plain) = (temp.path().join("odd\nname.jpg"), temp.path().join("plain.jpg"));
+        std::fs::write(&odd, b"odd").unwrap();
+        std::fs::write(&plain, b"plain").unwrap();
+        field.run("edit.addField", &json!({"layer": cities, "name": "photos", "type": "text"})).unwrap();
+        let named = format!("{};{}", odd.display(), plain.display());
+        field.run("edit.setValue", &json!({"layer": cities, "row": 0, "field": "photos", "value": named})).unwrap();
+        let mark = field.notice_mark();
+        let (_, back) = package(&mut field, &Value::Null).unwrap();
+        let entries: Vec<String> = rustgis_data::zip::read(&back).unwrap().into_iter().map(|(n, _)| n).collect();
+        assert!(entries.iter().any(|n| n == "photos/plain.jpg") && !entries.iter().any(|n| n.contains("odd")), "{entries:?}");
+        let said: Vec<String> = field.notices_since(mark).iter().map(|n| n.text.clone()).collect();
+        assert!(said.iter().any(|t| t.starts_with("1 photo(s) couldn't be put") && t.contains("tab or a line break")), "{said:?}");
+    }
+
+    /// A package from home whose photo index is there but can't be read is said, on opening and
+    /// on sending back: its photos can't be told from the field's.
+    #[test]
+    fn an_unreadable_photo_index_is_said_on_opening_and_on_sending_back() {
+        let temp = Temp::new("bad-index");
+        let mut home = sample();
+        home.path = Some(temp.path().join("home.rgis"));
+        let cities = layer(&home, "Cities");
+        home.run("edit.addField", &json!({"layer": cities, "name": "photos", "type": "text"})).unwrap();
+        let photo = temp.path().join("site.jpg");
+        std::fs::write(&photo, b"a picture").unwrap();
+        home.run("edit.setValue", &json!({"layer": cities, "row": 0, "field": "photos", "value": photo.display().to_string()})).unwrap();
+        let (_, out) = package(&mut home, &json!({"name": "Bad", "extent": [-180.0, -85.0, 180.0, 85.0]})).unwrap();
+        let unpacked = temp.path().join("field");
+        let text = unpack_into(&out, &unpacked).unwrap().0;
+        let index = unpacked.join("photos").join("index.tsv");
+        let notes = |project: &mut Project| -> Vec<String> {
+            project.take_read_notices(&[crate::project::ReadPart::Maps]).iter().map(crate::notice_text::NoticeText::english).collect()
+        };
+        // A photo the index lists that the package doesn't hold: counted.
+        let listed = std::fs::read_to_string(&index).unwrap();
+        let held = unpacked.join("photos").join("home-00001.jpg");
+        let bytes = std::fs::read(&held).unwrap();
+        std::fs::remove_file(&held).unwrap();
+        let said = notes(&mut project_in(&text, &unpacked).unwrap());
+        assert!(said.iter().any(|t| t.starts_with("1 photo(s) the field package lists aren't in it")), "{said:?}");
+        std::fs::write(&held, bytes).unwrap();
+        // An index that isn't UTF-8 text: damaged.
+        std::fs::write(&index, b"photos/home-00001.jpg\t\xff\n").unwrap();
+        let said = notes(&mut project_in(&text, &unpacked).unwrap());
+        assert!(said.iter().any(|t| t.contains("not UTF-8 text")), "{said:?}");
+        // An entry listed twice: the index is damaged.
+        std::fs::write(&index, format!("{listed}{listed}")).unwrap();
+        let said = notes(&mut project_in(&text, &unpacked).unwrap());
+        assert!(said.iter().any(|t| t.contains("is listed twice")), "{said:?}");
+        // The package's marker damaged: its photos can't be told as home's, and that is said.
+        let marker = unpacked.join(crate::cmd::field_changes::GIVEN);
+        let held_marker = std::fs::read(&marker).unwrap();
+        std::fs::write(&marker, b"not json").unwrap();
+        let said = notes(&mut project_in(&text, &unpacked).unwrap());
+        assert!(said.iter().any(|t| t.starts_with("The field package's photo index couldn't be read")), "{said:?}");
+        std::fs::write(&marker, held_marker).unwrap();
+        // The index gone from beside the photos: damaged too.
+        std::fs::remove_file(&index).unwrap();
+        let mut missing = project_in(&text, &unpacked).unwrap();
+        let said: Vec<String> =
+            missing.take_read_notices(&[crate::project::ReadPart::Maps]).iter().map(crate::notice_text::NoticeText::english).collect();
+        assert!(said.iter().any(|t| t.contains("missing beside the photos")), "{said:?}");
+        // The index damaged: a folder where the file was.
+        std::fs::create_dir(&index).unwrap();
+        let mut project = project_in(&text, &unpacked).unwrap();
+        let opened_notes: Vec<String> =
+            project.take_read_notices(&[crate::project::ReadPart::Maps]).iter().map(crate::notice_text::NoticeText::english).collect();
+        assert!(opened_notes.iter().any(|t| t.starts_with("The field package's photo index couldn't be read")), "{opened_notes:?}");
+        let mut field = opened(project);
+        field.opened_package = Some(temp.path().join("sent.rgisfield"));
+        // The feature names the unpacked photo: sending back can't tell it was home's.
+        let there = unpacked.join("photos").join("home-00001.jpg");
+        field.run("edit.setValue", &json!({"layer": cities, "row": 0, "field": "photos", "value": there.display().to_string()})).unwrap();
+        let mark = field.notice_mark();
+        package(&mut field, &Value::Null).unwrap();
+        let said: Vec<String> = field.notices_since(mark).iter().map(|n| n.text.clone()).collect();
+        assert!(said.iter().any(|t| t.starts_with("The photo index of the field package this map came from couldn't be read")), "{said:?}");
+    }
+
+    /// Unpacked into a folder whose name isn't UTF-8, a photo from home keeps its name at home
+    /// (no path the project holds can name the unpacked file), and that is said: the way back then
+    /// sees no edit in it. Apple's file system refuses such a name, so this runs on other Unix
+    /// systems.
+    #[cfg(all(unix, not(target_vendor = "apple")))]
+    #[test]
+    fn a_home_photo_unpacked_where_no_text_names_it_keeps_its_home_name() {
+        use std::os::unix::ffi::OsStrExt as _;
+        let temp = Temp::new("home-photo-non-utf8");
+        let mut home = sample();
+        home.path = Some(temp.path().join("home.rgis"));
+        let cities = layer(&home, "Cities");
+        home.run("edit.addField", &json!({"layer": cities, "name": "photos", "type": "text"})).unwrap();
+        let photo = temp.path().join("site.jpg");
+        std::fs::write(&photo, b"a picture").unwrap();
+        home.run("edit.setValue", &json!({"layer": cities, "row": 0, "field": "photos", "value": photo.display().to_string()})).unwrap();
+        let (_, out) = package(&mut home, &json!({"name": "Odd", "extent": [-180.0, -85.0, 180.0, 85.0]})).unwrap();
+        let unpacked = temp.path().join(std::ffi::OsStr::from_bytes(b"non-utf8-\xff"));
+        let text = unpack_into(&out, &unpacked).unwrap().0;
+        let mut project = project_in(&text, &unpacked).unwrap();
+        let said: Vec<String> =
+            project.take_read_notices(&[crate::project::ReadPart::Maps]).iter().map(crate::notice_text::NoticeText::english).collect();
+        assert!(said.iter().any(|t| t.starts_with("1 photo(s) the field package brought from home keep the names")), "{said:?}");
+        assert_eq!(value(&Session::new(project), "Cities", 0, "photos"), photo.display().to_string());
+    }
+
+    /// Every photos field of a layer is read going out, and coming back a name a feature already
+    /// gives under `photos/` isn't given to a photo carried.
+    #[test]
+    fn both_photos_fields_go_out_and_a_returns_names_keep_clear_of_those_given() {
+        let temp = Temp::new("two-photo-fields");
+        let (one, two) = (temp.path().join("one.jpg"), temp.path().join("x.jpg"));
+        std::fs::write(&one, b"one").unwrap();
+        std::fs::write(&two, b"two").unwrap();
+        let mut s = sample();
+        let cities = layer(&s, "Cities");
+        for field in ["photos", "photo"] {
+            s.run("edit.addField", &json!({"layer": cities, "name": field, "type": "text"})).unwrap();
+        }
+        s.run("edit.setValue", &json!({"layer": cities, "row": 0, "field": "photos", "value": one.display().to_string()})).unwrap();
+        s.run("edit.setValue", &json!({"layer": cities, "row": 0, "field": "photo", "value": two.display().to_string()})).unwrap();
+        let mut budget = u64::MAX;
+        let out = collect_photos(s.map(), &mut budget, usize::MAX).unwrap();
+        assert_eq!(out.entries.iter().filter(|(n, _)| n != INDEX).count(), 2);
+        // Coming back: a feature names `photos/x.jpg` (not on this device); the field's x.jpg takes
+        // another name.
+        s.run("edit.setValue", &json!({"layer": cities, "row": 1, "field": "photos", "value": "photos/x.jpg"})).unwrap();
+        let mut map = s.map().clone();
+        let back = take_photos(&mut map, &mut budget, "", usize::MAX).unwrap();
+        let names: Vec<&str> = back.entries.iter().map(|(n, _)| n.as_str()).filter(|n| *n != INDEX).collect();
+        assert!(names.contains(&"photos/2-x.jpg") && !names.contains(&"photos/x.jpg"), "{names:?}");
+    }
+
+    /// A photo taken into a layer's second photos field comes home with its edit.
+    #[test]
+    fn a_photo_in_a_second_photos_field_comes_home() {
+        let temp = Temp::new("second-field-home");
+        let mut home = sample();
+        home.path = Some(temp.path().join("home.rgis"));
+        let cities = layer(&home, "Cities");
+        for field in ["photos", "photo"] {
+            home.run("edit.addField", &json!({"layer": cities, "name": field, "type": "text"})).unwrap();
+        }
+        let id = home.map().layer(cities).unwrap().dataset.features[0].id;
+        let (_, out) = package(&mut home, &json!({"name": "Second", "extent": [-180.0, -85.0, 180.0, 85.0]})).unwrap();
+        let unpacked = temp.path().join("field");
+        let text = unpack_into(&out, &unpacked).unwrap().0;
+        let mut field = opened(project_in(&text, &unpacked).unwrap());
+        field.opened_package = Some(temp.path().join("sent.rgisfield"));
+        let taken = temp.path().join("photo-7.jpg");
+        std::fs::write(&taken, b"in the second field").unwrap();
+        let row = field.map().layer(cities).unwrap().dataset.features.iter().position(|f| f.id == id).unwrap();
+        field.run("edit.setValue", &json!({"layer": cities, "row": row, "field": "photo", "value": taken.display().to_string()})).unwrap();
+        let (_, back) = package(&mut field, &Value::Null).unwrap();
+        std::fs::remove_file(&taken).unwrap();
+        let sent = temp.path().join("back.rgisfield");
+        std::fs::write(&sent, &back).unwrap();
+        home.run("offline.bringBack", &json!({"path": sent.display().to_string()})).unwrap();
+        let copied = temp.path().join("Second photos").join("photo-7.jpg");
+        assert_eq!(std::fs::read(&copied).unwrap(), b"in the second field");
+        let row = home.map().layer(cities).unwrap().dataset.features.iter().position(|f| f.id == id).unwrap();
+        assert_eq!(value(&home, "Cities", row, "photo"), copied.display().to_string());
+    }
+
+    /// A return opened on another device and sent again carries the field's photos from there:
+    /// only a package from home maps its photos back to home's paths, so a return's own index
+    /// (which names the first phone's paths) never stands in for the photo.
+    #[test]
+    fn a_return_sent_again_from_another_device_carries_the_fields_photos() {
+        let temp = Temp::new("resent-photo");
+        let mut home = sample();
+        home.path = Some(temp.path().join("home.rgis"));
+        let cities = layer(&home, "Cities");
+        home.run("edit.addField", &json!({"layer": cities, "name": "photos", "type": "text"})).unwrap();
+        let (_, out) = package(&mut home, &json!({"name": "Again", "extent": [-180.0, -85.0, 180.0, 85.0]})).unwrap();
+        let first = temp.path().join("first");
+        let text = unpack_into(&out, &first).unwrap().0;
+        let mut phone = opened(project_in(&text, &first).unwrap());
+        phone.opened_package = Some(temp.path().join("sent.rgisfield"));
+        let taken = temp.path().join("photo-3.jpg");
+        std::fs::write(&taken, b"taken on the first phone").unwrap();
+        phone.run("edit.setValue", &json!({"layer": cities, "row": 0, "field": "photos", "value": taken.display().to_string()})).unwrap();
+        let (_, returned) = package(&mut phone, &Value::Null).unwrap();
+        // Gone from the first phone; the return is opened on another device and sent from there.
+        std::fs::remove_file(&taken).unwrap();
+        let second = temp.path().join("second");
+        let text = unpack_into(&returned, &second).unwrap().0;
+        let mut other = Session::new(project_in(&text, &second).unwrap());
+        other.opened_package = Some(temp.path().join("returned.rgisfield"));
+        let (_, again) = package(&mut other, &Value::Null).unwrap();
+        let entries = rustgis_data::zip::read(&again).unwrap();
+        assert!(entries.iter().any(|(n, b)| n == "photos/photo-3.jpg" && b == b"taken on the first phone"));
+    }
+
+    /// A package that goes back as a whole map (its rows weren't kept on the device) names the
+    /// photos it brought from home where they are at home: a feature the field left alone is no
+    /// edit, even when home's photo changed on disk meanwhile, so home's own edit to it stays.
+    #[test]
+    fn a_whole_map_return_leaves_a_feature_with_a_home_photo_as_home_has_it() {
+        let temp = Temp::new("whole-map-photo");
+        let mut home = sample();
+        home.path = Some(temp.path().join("home.rgis"));
+        let cities = layer(&home, "Cities");
+        home.run("edit.addField", &json!({"layer": cities, "name": "photos", "type": "text"})).unwrap();
+        let photo = temp.path().join("site.jpg");
+        std::fs::write(&photo, b"as it went out").unwrap();
+        home.run("edit.setValue", &json!({"layer": cities, "row": 0, "field": "photos", "value": photo.display().to_string()})).unwrap();
+        let id = home.map().layer(cities).unwrap().dataset.features[0].id;
+        let (_, out) = package(&mut home, &json!({"name": "Whole", "extent": [-180.0, -85.0, 180.0, 85.0]})).unwrap();
+        let unpacked = temp.path().join("field");
+        let text = unpack_into(&out, &unpacked).unwrap().0;
+        // Opened where its rows aren't kept: it goes back as a whole map.
+        let mut field = Session::new(project_in(&text, &unpacked).unwrap());
+        field.opened_package = Some(temp.path().join("sent.rgisfield"));
+        let mark = field.notice_mark();
+        let (_, back) = package(&mut field, &Value::Null).unwrap();
+        assert!(field.notices_since(mark).iter().any(|n| n.text.contains("as a whole map")));
+        assert!(rustgis_data::zip::read(&back).unwrap().iter().all(|(n, _)| n != "photos/site.jpg"));
+        // Meanwhile at home: the photo replaced on disk, and the feature's name changed.
+        std::fs::write(&photo, b"retaken at home").unwrap();
+        let name =
+            home.map().layer(cities).unwrap().dataset.fields.iter().find(|f| f.ty == rustgis_data::FieldType::Text).unwrap().name.clone();
+        home.run("edit.setValue", &json!({"layer": cities, "row": 0, "field": name, "value": "Home Edit"})).unwrap();
+        let sent = temp.path().join("back.rgisfield");
+        std::fs::write(&sent, &back).unwrap();
+        let done = home.run("offline.bringBack", &json!({"path": sent.display().to_string()})).unwrap();
+        assert_eq!(done["updated"].as_u64(), Some(0), "{done}");
+        let row = home.map().layer(cities).unwrap().dataset.features.iter().position(|f| f.id == id).unwrap();
+        assert_eq!(value(&home, "Cities", row, &name), "Home Edit");
+        assert_eq!(value(&home, "Cities", row, "photos"), photo.display().to_string());
+        assert!(!temp.path().join("Whole photos").exists());
+    }
+
+    /// Going out, a photo past what the package has room for stays home, and is counted. The
+    /// features aren't changed, so the map's rows stay shared with the project's; and a name a
+    /// feature already gives under `photos/` isn't given to another photo.
+    #[test]
+    fn a_photo_past_the_packages_budget_stays_home_and_is_counted() {
+        let temp = Temp::new("photo-budget");
+        let (small, large) = (temp.path().join("small.jpg"), temp.path().join("large.jpg"));
+        std::fs::write(&small, [0u8; 8]).unwrap();
+        std::fs::write(&large, [0u8; 64]).unwrap();
+        let mut s = sample();
+        let cities = layer(&s, "Cities");
+        s.run("edit.addField", &json!({"layer": cities, "name": "photos", "type": "text"})).unwrap();
+        let named = format!("{};{}", small.display(), large.display());
+        s.run("edit.setValue", &json!({"layer": cities, "row": 0, "field": "photos", "value": named})).unwrap();
+        s.run("edit.setValue", &json!({"layer": cities, "row": 1, "field": "photos", "value": "photos/home-00001.jpg"})).unwrap();
+        let map = s.map().clone();
+        let mut budget = 32;
+        let photos = collect_photos(&map, &mut budget, usize::MAX).unwrap();
+        assert_eq!(photos.too_large, [large.display().to_string()]);
+        assert_eq!(photos.missing, ["photos/home-00001.jpg"]);
+        assert_eq!(budget, 24);
+        let entries: Vec<&str> = photos.entries.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(entries, ["photos/home-00002.jpg", INDEX]);
+        let index = String::from_utf8(photos.entries[1].1.clone()).unwrap();
+        assert_eq!(index, format!("photos/home-00002.jpg\t{}\n", small.display()));
+        let (held, home) = (&map.layer(cities).unwrap().dataset.features, &s.map().layer(cities).unwrap().dataset.features);
+        assert!(held.shares(home));
     }
 
     #[test]
@@ -1372,8 +3226,8 @@ mod tests {
         home.run("edit.addField", &json!({"layer": cities, "name": "photos", "type": "text"})).unwrap();
         let (_, out) = package(&mut home, &json!({"name": "Semi", "extent": [-180.0, -85.0, 180.0, 85.0]})).unwrap();
         let unpacked = temp.path().join("field");
-        let text = unpack_into(&out, &unpacked).unwrap();
-        let mut field = Session::new(project_in(&text, &unpacked).unwrap());
+        let text = unpack_into(&out, &unpacked).unwrap().0;
+        let mut field = opened(project_in(&text, &unpacked).unwrap());
         field.opened_package = Some(temp.path().join("sent.rgisfield"));
         let cities = layer(&field, "Cities");
         // A picture in a folder with a `;` in its name, and a gif named by two features.
@@ -1420,8 +3274,8 @@ mod tests {
         home.path = Some(temp.path().join("home.rgis"));
         let (_, out) = package(&mut home, &json!({"name": "Odd", "extent": [-180.0, -85.0, 180.0, 85.0]})).unwrap();
         let unpacked = temp.path().join("field");
-        let text = unpack_into(&out, &unpacked).unwrap();
-        let mut field = Session::new(project_in(&text, &unpacked).unwrap());
+        let text = unpack_into(&out, &unpacked).unwrap().0;
+        let mut field = opened(project_in(&text, &unpacked).unwrap());
         field.opened_package = Some(temp.path().join("sent.rgisfield"));
         let (_, back) = package(&mut field, &Value::Null).unwrap();
         let path = temp.path().join("back.rgisfield");
@@ -1454,9 +3308,13 @@ mod tests {
         home.path = Some(temp.path().join("home.rgis"));
         let (_, bytes) = package(&mut home, &json!({"name": "Site", "extent": [-180.0, -85.0, 180.0, 85.0]})).unwrap();
         let unpacked = temp.path().join("field");
-        let text = unpack_into(&bytes, &unpacked).unwrap();
-        let mut field = Session::new(project_in(&text, &unpacked).unwrap());
+        let text = unpack_into(&bytes, &unpacked).unwrap().0;
+        let mut field = opened(project_in(&text, &unpacked).unwrap());
         field.opened_package = Some(temp.path().join("sent.rgisfield"));
+        // A feature naming the photo the package carries.
+        let cities = layer(&field, "Cities");
+        field.run("edit.addField", &json!({"layer": cities, "name": "photos", "type": "text"})).unwrap();
+        field.run("edit.setValue", &json!({"layer": cities, "row": 0, "field": "photos", "value": "photos/new.jpg"})).unwrap();
         let (_, back) = package(&mut field, &Value::Null).unwrap();
         let mut entries = rustgis_data::zip::read(&back).unwrap();
         entries.push(("photos/new.jpg".into(), b"photo".to_vec()));
@@ -1485,8 +3343,8 @@ mod tests {
         // The whole world: the area holds every feature, so the field's next id is free at home.
         let (_, out) = package(&mut home, &json!({"name": "All", "extent": [-180.0, -90.0, 180.0, 90.0]})).unwrap();
         let unpacked = temp.path().join("field");
-        let text = unpack_into(&out, &unpacked).unwrap();
-        let mut field = Session::new(project_in(&text, &unpacked).unwrap());
+        let text = unpack_into(&out, &unpacked).unwrap().0;
+        let mut field = opened(project_in(&text, &unpacked).unwrap());
         field.opened_package = Some(temp.path().join("sent.rgisfield"));
         let cities = layer(&field, "Cities");
         field.run("edit.addFeature", &json!({"layer": cities, "geometry": {"type": "Point", "coordinates": [10.0, 5.0]}})).unwrap();
@@ -1502,7 +3360,7 @@ mod tests {
         assert!(home.map().layer(home_cities).unwrap().dataset.features.iter().any(|f| f.id == id));
         // Again: refused, so the feature isn't there twice.
         let again = home.run("offline.bringBack", &json!({"path": path.display().to_string()})).unwrap_err();
-        assert!(again.contains("out of date"), "{again}");
+        assert!(again.contains("already"), "{again}");
         assert_eq!(home.map().layer(home_cities).unwrap().dataset.features.iter().filter(|f| f.id == id).count(), 1);
     }
 
@@ -1513,7 +3371,7 @@ mod tests {
         let params = json!({"name": "Site", "extent": [-180.0, -85.0, 180.0, 85.0]});
         let (_, out) = package(&mut home, &params).unwrap();
         let unpacked = temp.path().join("field");
-        let text = unpack_into(&out, &unpacked).unwrap();
+        let text = unpack_into(&out, &unpacked).unwrap().0;
         let field_project = project_in(&text, &unpacked).unwrap();
         let origin = field_project.field_origin.clone().unwrap();
         assert_eq!(origin.project, home.project.origin_id);
@@ -1632,8 +3490,8 @@ mod tests {
             .unwrap();
         let (_, out) = package(&mut other, &json!({"name": "Site", "extent": [-180.0, -85.0, 180.0, 85.0]})).unwrap();
         let unpacked = temp.path().join("field");
-        let text = unpack_into(&out, &unpacked).unwrap();
-        let mut field = Session::new(project_in(&text, &unpacked).unwrap());
+        let text = unpack_into(&out, &unpacked).unwrap().0;
+        let mut field = opened(project_in(&text, &unpacked).unwrap());
         field.opened_package = Some(temp.path().join("sent.rgisfield"));
         let (_, back) = package(&mut field, &Value::Null).unwrap();
         // Here, an area of that name made from this project's map.
@@ -1654,23 +3512,28 @@ mod tests {
         home.path = Some(temp.path().join("home.rgis"));
         let (_, out) = package(&mut home, &json!({"name": "Back", "extent": [-180.0, -85.0, 180.0, 85.0]})).unwrap();
         let unpacked = temp.path().join("field");
-        let text = unpack_into(&out, &unpacked).unwrap();
-        let mut field = Session::new(project_in(&text, &unpacked).unwrap());
+        let text = unpack_into(&out, &unpacked).unwrap().0;
+        let mut field = opened(project_in(&text, &unpacked).unwrap());
         field.opened_package = Some(temp.path().join("sent.rgisfield"));
         let cities = layer(&field, "Cities");
         let photo = temp.path().join("site.jpg");
         std::fs::write(&photo, b"jpeg").unwrap();
         field.run("edit.addField", &json!({"layer": cities, "name": "photos", "type": "text"})).unwrap();
         field.run("edit.setValue", &json!({"layer": cities, "row": 0, "field": "photos", "value": photo.display().to_string()})).unwrap();
+        let gone = field.map().layer(cities).unwrap().dataset.fields[0].name.clone();
+        field.run("edit.setValue", &json!({"layer": cities, "row": 0, "field": gone, "value": "Changed in the field"})).unwrap();
         let (_, back) = package(&mut field, &Value::Null).unwrap();
         std::fs::remove_file(&photo).unwrap();
-        // At home meanwhile, a field the field doesn't have: the sync is refused.
+        // At home meanwhile, a field the field changed is removed: Bring Back is refused.
         let home_cities = layer(&home, "Cities");
-        home.run("edit.addField", &json!({"layer": home_cities, "name": "extra", "type": "text"})).unwrap();
+        home.run("edit.deleteField", &json!({"layer": home_cities, "field": gone})).unwrap();
         let path = temp.path().join("back.rgisfield");
         std::fs::write(&path, &back).unwrap();
-        assert!(home.run("offline.bringBack", &json!({"path": path.display().to_string()})).is_err());
+        let refused = home.run("offline.bringBack", &json!({"path": path.display().to_string()})).unwrap_err();
+        assert!(refused.contains("hasn't the field(s)") && refused.contains(&gone), "{refused}");
         assert!(!temp.path().join("Back photos").exists());
+        // Nor the photos field it would have added.
+        assert!(home.map().layer(home_cities).unwrap().dataset.field_index("photos").is_none());
         // A file holds bytes only as a file of their size: a folder, or another size, doesn't.
         let file = temp.path().join("same.jpg");
         std::fs::write(&file, b"abc").unwrap();

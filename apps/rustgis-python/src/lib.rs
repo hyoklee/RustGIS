@@ -11,6 +11,7 @@ use pyo3::create_exception;
 use pyo3::exceptions::{PyException, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
+use rustgis_engine::data::loss::LossCode;
 use rustgis_engine::{Project, Session};
 use serde_json::Value;
 use std::io::Write;
@@ -84,13 +85,20 @@ struct Engine {
     /// What the session's store reported (the first failure of the keychain, a preferences file
     /// that couldn't be read), waiting to be logged by the call that is running or the next one.
     diagnostics: Arc<Mutex<Vec<String>>>,
+    /// Classified losses not yet raised as warnings, and where collecting them last stopped (the
+    /// notice mark and the session's loss counts). Only locked inside the session's lock.
+    losses: Mutex<Losses>,
 }
 
 impl Engine {
+    /// Runs `operation` on the session, then sets aside the losses it reported for the thread that
+    /// called it, under the same lock, so a call on another thread can't take them.
     fn with_session<T: Send>(&self, py: Python<'_>, operation: impl FnOnce(&mut Session) -> T + Send) -> T {
         with_native(py, || {
             let mut session = self.session.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-            operation(&mut session)
+            let result = operation(&mut session);
+            self.losses.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).collect(&session);
+            result
         })
     }
 
@@ -104,8 +112,43 @@ impl Engine {
     }
 }
 
+/// See [`Engine::losses`].
+struct Losses {
+    /// `(kind, code, text)` for the thread whose call reported it.
+    pending: Vec<(std::thread::ThreadId, (String, String, String))>,
+    mark: u64,
+    given: Vec<(LossCode, u64)>,
+}
+
+impl Losses {
+    /// Sets aside the losses `session` gave since the last call, for the calling thread, while
+    /// their notices are still in its queue (after every call, so before `take_notices` drains
+    /// it). One the queue no longer keeps (past its last 200) is set aside as one entry per code
+    /// that says how many.
+    fn collect(&mut self, session: &Session) {
+        let thread = std::thread::current().id();
+        let kept: Vec<(LossCode, String)> =
+            session.notices_since(self.mark).iter().filter_map(|n| n.loss().map(|code| (code, n.text.clone()))).collect();
+        for &(code, given) in session.losses_given() {
+            let was = self.given.iter().find(|(c, _)| *c == code).map_or(0, |(_, n)| *n);
+            let held = kept.iter().filter(|(c, _)| *c == code).count() as u64;
+            let lost = given.saturating_sub(was).saturating_sub(held);
+            if lost > 0 {
+                let spec = code.spec();
+                let text = format!("{lost} further {} notice(s) were not kept", spec.id);
+                self.pending.push((thread, (spec.kind.id().into(), spec.id.into(), text)));
+            }
+        }
+        self.pending.extend(kept.into_iter().map(|(code, text)| (thread, (code.spec().kind.id().into(), code.spec().id.into(), text))));
+        self.mark = session.notice_mark();
+        self.given = session.losses_given().to_vec();
+    }
+}
+
 #[pymethods]
 impl Engine {
+    /// An empty session; `use_saved_secrets` reads the desktop app's saved connections, and
+    /// asks the system keychain for a secret only when a command needs one.
     #[new]
     #[pyo3(signature = (use_saved_secrets=false))]
     fn new(py: Python<'_>, use_saved_secrets: bool) -> Self {
@@ -121,7 +164,8 @@ impl Engine {
             }
             session
         });
-        let engine = Engine { session: Mutex::new(session), diagnostics };
+        let losses = Losses { pending: Vec::new(), mark: session.notice_mark(), given: session.losses_given().to_vec() };
+        let engine = Engine { session: Mutex::new(session), diagnostics, losses: Mutex::new(losses) };
         engine.flush(py);
         engine
     }
@@ -169,43 +213,94 @@ impl Engine {
             if !selected && found.is_streamed() {
                 // Source metadata was reported when this layer opened. A fresh whole read may
                 // discover further notes, which must survive this boundary without replaying those.
-                let opened_notes: Vec<String> = found
+                let opened_notes: Vec<rustgis_engine::data::loss::Note> = found
                     .source
                     .as_ref()
                     .and_then(|source| source.info())
-                    .map(|info| info.notes.iter().map(|note| format!("{}: {note}", info.name)).collect())
+                    .map(|info| info.notes.iter().map(|note| note.clone().prefixed(&info.name)).collect())
                     .unwrap_or_default();
                 let (ds, report) = found.load_all_reported().map_err(|e| format!("{}: {e}", found.name))?;
                 let name = found.name.clone();
-                match report.skipped {
-                    0 => {}
-                    1 => session.warn(format!("{name}: 1 row couldn't be read and was left out")),
-                    n => session.warn(format!("{name}: {n} rows couldn't be read and were left out")),
+                if report.skipped > 0 {
+                    session.say(rustgis_engine::cmd::whole::unread_note(&name, report.skipped));
                 }
+                // A Z/M loss this export says from its read; one said only when the layer opened
+                // isn't said here again, so the export's own note says it.
+                let mut read_zm = false;
                 for message in report.messages.into_iter().filter(|message| !opened_notes.contains(message)) {
-                    session.notify(message, false);
+                    read_zm |= message.loss == Some(rustgis_engine::data::loss::LossCode::DroppedZm);
+                    session.say(message);
                 }
-                if let Some(note) = rustgis_engine::data::zm_export_note([&ds], &format!("{name} as GeoJSON")) {
-                    session.notify(note, false);
+                // What GeoJSON, in WGS 84, lacks of it, as an export to GeoJSON says it; a Z/M loss
+                // the read just said isn't said again, as the file writer leaves it
+                // (`share::coalesce_read_zm`).
+                let target = format!("{name} as GeoJSON");
+                let generic = rustgis_engine::data::zm_export_note([&ds], &target).filter(|_| read_zm);
+                for note in
+                    rustgis_engine::data::export_notes([(&ds, ds.lonlat_extent())], &target, rustgis_engine::data::raster::Crs::LonLat)
+                {
+                    if generic.as_ref() != Some(&note) {
+                        session.say(note);
+                    }
                 }
-                return Ok(rustgis_engine::data::io::to_geojson(&ds).to_string());
+                // GeoJSON is longitude/latitude, whatever system the source holds its coordinates in;
+                // a feature with a place that can't be given there is in it without its geometry.
+                let (lonlat, unplaced) = ds.in_lonlat_leaving_out()?;
+                if let Some(note) = rustgis_engine::data::unplaced_note(&format!("{name} as GeoJSON"), &ds.name, unplaced) {
+                    session.say(note);
+                }
+                return Ok(rustgis_engine::data::io::to_geojson(&lonlat).to_string());
             }
             if !selected {
-                let text = rustgis_engine::data::io::to_geojson(&found.dataset).to_string();
-                let note = rustgis_engine::data::zm_export_note([&found.dataset], &format!("{} as GeoJSON", found.name));
-                if let Some(note) = note {
-                    session.notify(note, false);
+                let (lonlat, unplaced) = found.dataset.in_lonlat_leaving_out()?;
+                let text = rustgis_engine::data::io::to_geojson(&lonlat).to_string();
+                let target = format!("{} as GeoJSON", found.name);
+                let notes = rustgis_engine::data::export_notes(
+                    [(&found.dataset, found.dataset.lonlat_extent())],
+                    &target,
+                    rustgis_engine::data::raster::Crs::LonLat,
+                );
+                let unplaced = rustgis_engine::data::unplaced_note(&target, &found.name, unplaced);
+                for note in notes {
+                    session.say(note);
+                }
+                if let Some(note) = unplaced {
+                    session.say(note);
                 }
                 return Ok(text);
             }
             let mut ds = rustgis_engine::data::Dataset::new(found.name.clone(), found.geometry_type(), found.dataset.fields.clone());
             ds.zm_dropped = found.dataset.zm_dropped;
-            for f in found.selection.iter().filter_map(|r| found.dataset.features.get(*r)) {
-                ds.push(f.geometry.clone(), f.attrs.clone());
+            // Copied in longitude/latitude, the system a new dataset holds its coordinates in:
+            // exactly through WGS 84, as the whole layer's GeoJSON is, whatever map it is shown on.
+            // A layer whose system can't be converted fails only with a geometry to convert, as
+            // it did when each geometry was converted on its own.
+            // A geometry with a place that can't be given there is left out, and counted.
+            let to = found.dataset.lonlat_conversion();
+            let mut unplaced = 0usize;
+            for r in found.selection.iter().filter_map(|&i| found.dataset.features.row(i)) {
+                let g = match r.geometry() {
+                    Some(g) => {
+                        let to = to.as_ref().map_err(|e| format!("{}: {e}", found.name))?;
+                        let g = rustgis_engine::data::Dataset::geometry_to_lonlat_by(to, g).ok().map(std::borrow::Cow::into_owned);
+                        unplaced += usize::from(g.is_none());
+                        g
+                    }
+                    None => None,
+                };
+                ds.push(g, r.values().cloned().collect());
             }
             let text = rustgis_engine::data::io::to_geojson(&ds).to_string();
-            if let Some(note) = rustgis_engine::data::zm_export_note([&ds], &format!("{} as GeoJSON", ds.name)) {
-                session.notify(note, false);
+            // The selected rows lack what the layer's do: said of the layer, whose system and body
+            // the copy in longitude/latitude no longer holds, at the selected rows' places.
+            let target = format!("{} as GeoJSON", ds.name);
+            for note in
+                rustgis_engine::data::export_notes([(&found.dataset, ds.extent())], &target, rustgis_engine::data::raster::Crs::LonLat)
+            {
+                session.say(note);
+            }
+            if let Some(note) = rustgis_engine::data::unplaced_note(&format!("{} as GeoJSON", ds.name), &ds.name, unplaced) {
+                session.say(note);
             }
             Ok::<String, String>(text)
         });
@@ -251,6 +346,22 @@ impl Engine {
         });
         self.flush(py);
         result.map_err(RustGISError::new_err)
+    }
+
+    /// The classified losses this thread's calls reported since it last asked, as
+    /// `(kind, code, text)`, oldest first, which the package raises as warnings; `take_notices`
+    /// still returns them too.
+    fn _take_losses(&self, py: Python<'_>) -> Vec<(String, String, String)> {
+        let thread = std::thread::current().id();
+        let losses = &self.losses;
+        // This thread's own call set them aside under the session's lock and has returned, so
+        // only their own lock is needed: taking them doesn't wait for another session's work.
+        py.detach(|| {
+            let mut losses = losses.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            let (mine, others) = std::mem::take(&mut losses.pending).into_iter().partition(|(t, _)| *t == thread);
+            losses.pending = others;
+            mine.into_iter().map(|(_, loss)| loss).collect::<Vec<_>>()
+        })
     }
 
     /// The notices commands have given since the last call (a file's warnings, a tool's

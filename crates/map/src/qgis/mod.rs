@@ -31,8 +31,9 @@ use crate::effects::Blend;
 use crate::symbology::{Labeling, LineStroke, MarkerRotation, Renderer};
 pub use annotation::{Annotation, MAX_ITEMS as MAX_ANNOTATIONS};
 pub use expr::{reads_measure, to_sql};
-pub use source::{MAX_MEMORY_FIELDS, Source, VirtualFrom, is_drive_relative, is_relative};
-pub use structure::{MAX_BOOKMARKS, MAX_RELATIONS, ProjectBookmark, ProjectRelation};
+use rustgis_data::loss::LossCode;
+pub use source::{MAX_MEMORY_FIELDS, Source, VirtualFrom, WebOptions, is_drive_relative, is_relative};
+pub use structure::{MAX_BOOKMARKS, MAX_RELATIONS, ProjectBookmark, ProjectRelation, listed};
 
 /// The most XML nodes a project or style is read with (a large project's file is some hundred
 /// thousand).
@@ -55,8 +56,43 @@ pub struct Report {
     /// Where each note is in `notes`, by layer, kind and text: a hostile project can make
     /// thousands of different notes, and a repeat is found without going through them all.
     #[serde(skip)]
-    index: HashMap<(String, NoteKind, String), usize>,
+    index: HashMap<NoteKey, usize>,
+    /// Different notes past [`MAX_NOTES`], not kept but counted in a closing note of their kind
+    /// and loss code.
+    #[serde(skip)]
+    more: HashMap<(NoteKind, Option<LossCode>), usize>,
+    /// Where each closing note is in `notes`, kept in step by [`Report::forget`].
+    #[serde(skip)]
+    closing: HashMap<(NoteKind, Option<LossCode>), usize>,
+    /// Raster image and SVG markers' images by their path (`imageFile`, `name`) and the colours
+    /// set in them, read before the symbols showing them (`symbol::read_images`): each kept image,
+    /// or why it isn't drawn. Carried here because every symbol reader already takes the report;
+    /// passing them beside it would add a parameter to each reader and to each of their callers.
+    #[serde(skip)]
+    images: HashMap<(String, symbol::Paint), Result<symbol::MarkerImage, String>>,
 }
+
+/// A [`ReadImage`]'s reason for a file that doesn't open.
+pub const IMAGE_UNOPENED: &str = "whose image file doesn't open";
+
+/// What an SVG marker layer sets in its SVG's `param(…)` values.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SvgColours {
+    pub fill: Rgba,
+    pub outline: Rgba,
+    /// In points, as `size` is: the outline's width in the SVG's own units follows from their ratio.
+    pub outline_width: f32,
+    /// The marker's width, in points.
+    pub size: f32,
+}
+
+/// Reads a raster image or SVG marker's image for the importer, which opens no file itself: given its
+/// `base64:` text or its file's path (made absolute from the project's folder), and for an SVG
+/// marker the colours its layer sets, the image as base64, its height over its width and whether
+/// those colours were set in it (if not, it is the same image whatever they are), or why it isn't
+/// drawn, as the end of a note's "raster image markers …, drawn as circles" or "SVG markers …,
+/// drawn as circles" (such as [`IMAGE_UNOPENED`]), and whether that is so for these colours alone.
+pub type ReadImage<'a> = dyn FnMut(&str, Option<&SvgColours>) -> Result<(String, f32, bool), (&'static str, bool)> + 'a;
 
 /// One thing an import couldn't carry over as QGIS has it.
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -67,6 +103,17 @@ pub struct Note {
     pub text: String,
     /// How many times it came up (once per symbol, class or rule it applies to).
     pub count: usize,
+    /// What happened to the layer's data, when this is a loss of data (features, geometry,
+    /// attributes, coordinates or times) and not only of how the map is drawn.
+    #[serde(serialize_with = "loss_id", skip_serializing_if = "Option::is_none")]
+    pub loss: Option<LossCode>,
+}
+
+fn loss_id<S: serde::Serializer>(code: &Option<LossCode>, s: S) -> Result<S::Ok, S::Error> {
+    match code {
+        Some(code) => s.serialize_str(code.spec().id),
+        None => s.serialize_none(),
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
@@ -78,16 +125,40 @@ pub enum NoteKind {
     Skipped,
 }
 
+/// A note's identity: a coded note never merges with a plain one or one of another code.
+type NoteKey = (String, NoteKind, Option<LossCode>, String);
+
 impl Report {
     /// Notes `text` about `layer`, counting a repeat rather than listing it again.
     pub fn note(&mut self, layer: &str, kind: NoteKind, text: impl Into<String>) {
-        let key = (layer.to_string(), kind, text.into());
+        self.note_coded(layer, kind, None, text.into());
+    }
+
+    fn note_coded(&mut self, layer: &str, kind: NoteKind, loss: Option<LossCode>, text: String) {
+        let key: NoteKey = (layer.to_string(), kind, loss, text);
         if let Some(n) = self.index.get(&key).and_then(|&i| self.notes.get_mut(i)) {
             n.count = n.count.saturating_add(1);
         } else if self.notes.len() < MAX_NOTES {
             self.index.insert(key.clone(), self.notes.len());
-            let (layer, kind, text) = key;
-            self.notes.push(Note { layer, kind, text, count: 1 });
+            let (layer, kind, loss, text) = key;
+            self.notes.push(Note { layer, kind, text, count: 1, loss });
+        } else {
+            // Past the cap, a new note is counted in the one closing note of its kind and code,
+            // never listed itself (a loss keeps its code there).
+            let at = (kind, loss);
+            let more = self.more.get(&at).copied().unwrap_or(0).saturating_add(1);
+            let text = format!("{more} more note(s) not listed");
+            match self.closing.get(&at).copied().and_then(|i| self.notes.get_mut(i)) {
+                Some(closing) => {
+                    closing.text = text;
+                    closing.count = closing.count.saturating_add(1);
+                }
+                None => {
+                    self.notes.push(Note { layer: String::new(), kind, text, count: 1, loss });
+                    self.closing.insert(at, self.notes.len() - 1);
+                }
+            }
+            self.more.insert(at, more);
         }
     }
 
@@ -99,9 +170,21 @@ impl Report {
         self.note(layer, NoteKind::Skipped, text);
     }
 
-    /// Withdraws a provisional note once checking against the destination fields disproves it.
+    /// Notes a loss of the layer's data (not of how it is drawn) with its code, which a notice
+    /// and `--strict` go by. A coded note never merges with a plain one.
+    pub fn lost(&mut self, layer: &str, kind: NoteKind, code: LossCode, text: impl Into<String>) {
+        self.note_coded(layer, kind, Some(code), text.into());
+    }
+
+    /// How many times `text` was noted for `layer` (plain).
+    fn noted(&self, layer: &str, kind: NoteKind, text: &str) -> usize {
+        let key: NoteKey = (layer.to_string(), kind, None, text.to_string());
+        self.index.get(&key).and_then(|&i| self.notes.get(i)).map_or(0, |n| n.count)
+    }
+
+    /// Withdraws a provisional plain note once checking against the destination fields disproves it.
     fn forget(&mut self, layer: &str, kind: NoteKind, text: &str) {
-        let key = (layer.to_string(), kind, text.to_string());
+        let key: NoteKey = (layer.to_string(), kind, None, text.to_string());
         let Some(&at) = self.index.get(&key) else { return };
         if let Some(note) = self.notes.get_mut(at)
             && note.count > 1
@@ -109,8 +192,17 @@ impl Report {
             note.count -= 1;
             return;
         }
-        self.notes.retain(|n| n.layer != layer || n.kind != kind || n.text != text);
-        self.index = self.notes.iter().enumerate().map(|(i, n)| ((n.layer.clone(), n.kind, n.text.clone()), i)).collect();
+        self.notes.retain(|n| n.layer != layer || n.kind != kind || n.loss.is_some() || n.text != text);
+        self.index = self.notes.iter().enumerate().map(|(i, n)| ((n.layer.clone(), n.kind, n.loss, n.text.clone()), i)).collect();
+        // The closing notes moved up with the rest.
+        self.closing.clear();
+        for (&(kind, loss), &more) in &self.more {
+            let text = format!("{more} more note(s) not listed");
+            let at = self.notes.iter().rposition(|n| n.kind == kind && n.loss == loss && n.layer.is_empty() && n.text == text);
+            if let Some(at) = at.filter(|_| more > 0) {
+                self.closing.insert((kind, loss), at);
+            }
+        }
     }
 }
 
@@ -493,13 +585,15 @@ pub struct ProjectLayer {
 }
 
 /// Reads a QGIS project. `dir` is the folder the project is in, which its relative paths start
-/// from. Notes on what can't be carried over go to `report`.
-pub fn read_project(text: &str, dir: &str, report: &mut Report) -> Result<Project, String> {
+/// from; `images` reads its raster image and SVG markers' images. Notes on what can't be carried over go
+/// to `report`.
+pub fn read_project(text: &str, dir: &str, images: &mut ReadImage, report: &mut Report) -> Result<Project, String> {
     let doc = parse(text, "a QGIS project")?;
     let root = doc.root_element();
     if !root.has_tag_name("qgis") {
         return Err("not a QGIS project (.qgs): its root element isn't <qgis>".into());
     }
+    symbol::read_images(root, dir, images, report);
     // The main map canvas: its view, and (before QGIS 3) the project's coordinate system.
     let canvas = root.children().find(|c| c.has_tag_name("mapcanvas") && c.attribute("name").is_none_or(|n| n == "theMapCanvas"));
     let crs = child(root, "projectCrs")
@@ -540,7 +634,18 @@ pub fn read_project(text: &str, dir: &str, report: &mut Report) -> Result<Projec
     let maplayers: Vec<Node> =
         child(root, "projectlayers").map(|p| p.children().filter(|c| c.has_tag_name("maplayer")).collect()).unwrap_or_default();
     if maplayers.len() > MAX_LAYERS {
-        report.skipped("", format!("layers past the first {MAX_LAYERS}"));
+        // Coded only when a layer left out holds data: a group or annotation layer holds none, nor
+        // does a memory layer, which QGIS saves without its features.
+        let text = format!("layers past the first {MAX_LAYERS}");
+        let holds_data = |ml: &Node| {
+            !matches!(ml.attribute("type"), Some("group" | "annotation"))
+                && child(*ml, "provider").and_then(|p| p.text()).map(str::trim) != Some("memory")
+        };
+        if maplayers.iter().skip(MAX_LAYERS).any(holds_data) {
+            report.lost("", NoteKind::Skipped, LossCode::DroppedFeature, text);
+        } else {
+            report.skipped("", text);
+        }
     }
     let mut layers: Vec<(Option<usize>, ProjectLayer)> = Vec::new();
     // QGIS group layers (a group drawn as one) whose blending mode RustGIS's groups don't have,
@@ -602,6 +707,11 @@ pub fn read_project(text: &str, dir: &str, report: &mut Report) -> Result<Projec
         let kind = ml.attribute("type").unwrap_or_default().to_string();
         let vector = kind == "vector";
         let definition_query = definition_query(&source, &name, "subset string", report);
+        if definition_query.is_some()
+            && let Source::File { path, subset: Some(q), .. } = &source
+        {
+            note_matching(&name, "its filter (subset string)", &[(q, dialect(path, &provider))], report);
+        }
         let style = read_style_node(ml, &name, report);
         let annotations = if kind == "annotation" { annotation::read(ml, dir, &name, report) } else { Vec::new() };
         layers.push((
@@ -659,12 +769,40 @@ fn definition_query(source: &Source, name: &str, what: &str, report: &mut Report
     }
 }
 
+/// The dialect of a file's filter: SQLite's for the `spatialite` provider, a GeoPackage or a
+/// SQLite database, OGR SQL's for the rest.
+fn dialect(path: &str, provider: &str) -> expr::Dialect {
+    // An `ogr` SpatiaLite file is told by its extension; one named otherwise reads as OGR SQL's.
+    let ext = path.rsplit('.').next().unwrap_or_default().to_ascii_lowercase();
+    if provider == "spatialite" || matches!(ext.as_str(), "gpkg" | "sqlite" | "sqlite3" | "db" | "spatialite") {
+        expr::Dialect::Sqlite
+    } else {
+        expr::Dialect::Ogr
+    }
+}
+
+/// Notes, once for `layer`, where `filters` (each read under its dialect) match otherwise in
+/// RustGIS than in QGIS. `what` names them: "its filter (subset string)", "its rules".
+fn note_matching(layer: &str, what: &str, filters: &[(&str, expr::Dialect)], report: &mut Report) {
+    if filters.iter().any(|(f, d)| expr::case_differs(f, *d)) {
+        report.approximated(layer, format!("{what}, matching text ignoring letter case where QGIS tells case apart"));
+    }
+    if filters.iter().any(|(f, _)| expr::null_in_not_in(f)) {
+        report.approximated(
+            layer,
+            format!("{what}, whose NOT IN list holds NULL: RustGIS skips the NULL, so it matches the features QGIS takes as unknown"),
+        );
+    }
+}
+
 /// Virtual layers that select every column of one layer, with or without a `WHERE` clause, read
 /// as that layer's file with the clause as its filter (with the layer's own filter too, when it
 /// is another of the project's layers). A virtual layer on another such one is read once that
 /// one is, whatever their order, up to [`MAX_VIRTUAL_CHAIN`] deep. The rest are left as they are,
 /// for the import to note.
 fn resolve_virtual_layers(layers: &mut [ProjectLayer], report: &mut Report) {
+    // The parts (filter, dialect) of each virtual layer read so far, by id, for one on it to carry.
+    let mut chained: std::collections::HashMap<String, Vec<(String, expr::Dialect)>> = std::collections::HashMap::new();
     for _ in 0..MAX_VIRTUAL_CHAIN {
         let mut changed = false;
         for i in 0..layers.len() {
@@ -694,6 +832,17 @@ fn resolve_virtual_layers(layers: &mut [ProjectLayer], report: &mut Report) {
                 q => (q.clone(), false),
             };
             let filter = filter.clone();
+            // The parts of the layer below, when it is a virtual one read before; else its filter.
+            let below = match from {
+                source::VirtualFrom::Layer(id) => chained.get(id).cloned(),
+                _ => None,
+            };
+            let provider = match from {
+                source::VirtualFrom::Layer(id) => layers.iter().find(|l| &l.id == id).map(|l| l.provider.clone()),
+                _ => None,
+            }
+            .unwrap_or_default();
+            let base_parts = |a: &String| below.clone().unwrap_or_else(|| vec![(a.clone(), dialect(&path, &provider))]);
             let Some(l) = layers.get_mut(i) else { continue };
             if base_too_long {
                 report.skipped(&l.name, "the filter of the layer its virtual layer selects from, which is too long to read");
@@ -706,17 +855,36 @@ fn resolve_virtual_layers(layers: &mut [ProjectLayer], report: &mut Report) {
                 }
                 f => f,
             };
+            // What the combined filter holds, each part under its own dialect.
+            let mut parts: Vec<(String, expr::Dialect)> = Vec::new();
             let subset = match (subset, filter) {
                 (Some(a), Some(b)) if a.len() + b.len() + 11 > max => {
                     report.skipped(&l.name, "its filter (from its virtual layer's query) with that of the layer it selects from, too long to read together: the latter alone kept");
+                    parts.extend(base_parts(&a));
                     Some(a)
                 }
-                (Some(a), Some(b)) => Some(format!("({a}) AND ({b})")),
-                (a, b) => a.or(b),
+                (Some(a), Some(b)) => {
+                    parts.extend(base_parts(&a));
+                    parts.push((b.clone(), expr::Dialect::Sqlite));
+                    Some(format!("({a}) AND ({b})"))
+                }
+                (Some(a), None) => {
+                    parts.extend(base_parts(&a));
+                    Some(a)
+                }
+                (None, b) => {
+                    parts.extend(b.iter().map(|f| (f.clone(), expr::Dialect::Sqlite)));
+                    b
+                }
             };
             let resolved = Source::File { path, layer, subset, ignored };
             l.definition_query =
                 definition_query(&resolved, &l.name, "from its virtual layer's query and the layer it selects from", report);
+            if l.definition_query.is_some() {
+                let seen: Vec<(&str, expr::Dialect)> = parts.iter().map(|(q, d)| (q.as_str(), *d)).collect();
+                note_matching(&l.name, "its filter (from its virtual layer's query and the layer it selects from)", &seen, report);
+            }
+            chained.insert(l.id.clone(), parts);
             l.source = resolved;
             changed = true;
         }
@@ -798,12 +966,15 @@ fn resolve_virtual_layers(layers: &mut [ProjectLayer], report: &mut Report) {
 const MAX_VIRTUAL_CHAIN: usize = 8;
 
 /// Reads a QGIS layer style (a `.qml` file's text) for the layer named `layer` (for the notes).
-pub fn read_style(text: &str, layer: &str, report: &mut Report) -> Result<Style, String> {
+/// `dir` is the folder relative image paths start from (empty: none); `images` reads its raster
+/// image markers' images.
+pub fn read_style(text: &str, layer: &str, dir: &str, images: &mut ReadImage, report: &mut Report) -> Result<Style, String> {
     let doc = parse(text, "a QGIS layer style")?;
     let root = doc.root_element();
     if !root.has_tag_name("qgis") {
         return Err("not a QGIS layer style (.qml): its root element isn't <qgis>".into());
     }
+    symbol::read_images(root, dir, images, report);
     Ok(read_style_node(root, layer, report))
 }
 
@@ -924,13 +1095,6 @@ fn project_notes(root: Node, report: &mut Report) {
 /// `effects`: the groups whose blending mode, draw effect is left out), and a drawing order of
 /// its own.
 fn group_notes(tree: &Tree, blended: &[String], effects: &[String], report: &mut Report) {
-    let listed = |names: &[&str]| {
-        let mut text = names.iter().take(8).copied().collect::<Vec<_>>().join(", ");
-        if names.len() > 8 {
-            text.push_str(", …");
-        }
-        format!("{}: {text}", names.len())
-    };
     if tree.folded > 0 {
         report.approximated(
             "",

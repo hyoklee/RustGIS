@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use serde_json::{Value, json};
 
 use super::ps;
+use crate::notice_text::NoticeText;
 use crate::{CmdResult, CommandSpec as C, Project, Session, Tool};
 
 pub fn commands() -> Vec<C> {
@@ -18,6 +19,8 @@ pub fn commands() -> Vec<C> {
         C::new("project.save", "Save Project", "Project", save).inputs(save_inputs).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files)).key("Mod+S").view().params(r#"{"path"?: string}"#),
         C::new("project.saveAs", "Save Project As", "Project", save_as).inputs(save_as_inputs).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files)).key("Mod+Shift+S").view().params(r#"{"path": string}"#),
         C::new("project.rename", "Rename Project", "Project", rename).roles(&[]).effects(crate::policy::Effects::NONE).params(r#"{"name": string}"#),
+        C::new("project.coordinateSystem", "Project Coordinate System", "Project", coordinate_system).roles(&[]).effects(crate::policy::Effects::NONE)
+            .params(r#"{"crs"?: the system new maps are drawn in and new empty layers are held in: EPSG:<code>, ESRI:<code>, WKT or a PROJ string ("" or null: none, as a project starts; omitted: kept), "fromFirstLayer"?: bool (while the project has none, the first layer added with a coordinate system gives it; omitted: kept)}"#),
         C::new("edit.undo", "Undo", "Quick Access Toolbar", |s, _| if s.undo() { Ok(Value::Null) } else { Err("nothing to undo".into()) }).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::History))
             .key("Mod+Z")
             .view()
@@ -122,7 +125,7 @@ fn export_log(s: &mut Session, p: &Value) -> CmdResult {
     rustgis_data::io::write_atomic_with(&path, |w| s.log.write(w, format == "csv")).map_err(|e| format!("{}: {e}", path.display()))?;
     // Entries dropped past the log's limits aren't in the file: said.
     let dropped = s.log.dropped_said().map(|d| format!("; not in it: {d}")).unwrap_or_default();
-    s.notify_written(format!("Exported the session log ({n} entries) to {}{dropped}", path.display()), false);
+    s.notify_written(format!("Exported the session log ({n} entries) to {}{dropped}", path.display()));
     Ok(json!({"path": path.display().to_string(), "entries": n, "format": format}))
 }
 
@@ -148,94 +151,58 @@ pub(crate) fn reset_to(s: &mut Session, p: Project) {
     reset(s, p);
 }
 
-/// A provider loss diagnostic beginning with a definite or explicitly unknown item count.
-/// The provider is empty for a note with no `provider: ` prefix ("3 rows could not be read…").
-fn counted_conversion_loss(note: &str) -> Option<(&str, Option<u128>, &str)> {
-    note.split_once(": ").and_then(|(provider, body)| counted_body(provider, body)).or_else(|| counted_body("", note))
-}
-
-fn counted_body<'a>(provider: &'a str, body: &'a str) -> Option<(&'a str, Option<u128>, &'a str)> {
-    if let Some(tail) = body.strip_prefix("an unknown number of ") {
-        return Some((provider, None, tail));
-    }
-    let (count, tail) = body.split_once(' ')?;
-    if count.is_empty() || !count.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    Some((provider, Some(count.parse().ok()?), tail))
-}
-
-/// Whether a note states an amount: a leading count, "on N source feature(s)", or a GDAL
-/// "(N occurrence(s))" suffix. A note with none needs no per-layer qualifier.
-fn shows_count(note: &str) -> bool {
-    let digits_before = |marker: &str| {
-        note.split(marker)
-            .next()
-            .and_then(|head| head.rsplit([' ', '(']).next())
-            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
-            && note.contains(marker)
-    };
-    note.split_whitespace().next().is_some_and(|w| w.bytes().all(|b| b.is_ascii_digit()))
-        || counted_conversion_loss(note).is_some()
-        || digits_before(" source feature")
-        || digits_before(" occurrence(s))")
-}
-
+/// One kind of loss on opening, gathered over the layers that said it.
 struct ConversionLoss {
     layers: usize,
     first: String,
-    note: String,
-    total: Option<u128>,
-    unknown: bool,
-    /// The note whose wording the grouped notice uses: the first unknown one once any count is
-    /// unknown, so a definite "were left out" isn't claimed for layers that may have lost none.
-    wording: String,
+    /// The first layer's note, said as it is when no other note joins it.
+    note: rustgis_data::loss::Note,
+    /// The notes' total, or `None` once any count is unknown or the total too large to hold; for
+    /// notes without a tally, unused.
+    total: Option<u64>,
+    /// Whether the first layer gave several notes of this kind (GDAL's integer overflows, one
+    /// per value), so its note alone doesn't say its count.
+    merged: bool,
+    /// The code the group says: any of its notes' (a definite count is coded where an unknown
+    /// one of the same kind isn't, and the group still holds that loss).
+    loss: Option<rustgis_data::loss::LossCode>,
 }
 
 impl ConversionLoss {
-    fn new(first: &str, note: String) -> Self {
-        let total = counted_conversion_loss(&note).and_then(|(_, count, _)| count);
-        let unknown = note.contains("an unknown number of");
-        Self { layers: 1, first: first.into(), wording: note.clone(), note, total, unknown }
+    fn new(first: &str, note: rustgis_data::loss::Note, total: Option<u64>, merged: bool) -> Self {
+        let loss = note.loss;
+        Self { layers: 1, first: first.into(), note, total, merged, loss }
     }
 
-    fn add(&mut self, note: &str) {
+    fn add(&mut self, amount: Option<u64>, loss: Option<rustgis_data::loss::LossCode>) {
         self.layers += 1;
-        let amount = counted_conversion_loss(note).and_then(|(_, count, _)| count);
+        self.loss = self.loss.or(loss);
         self.total = self.total.zip(amount).and_then(|(total, amount)| total.checked_add(amount));
-        if note.contains("an unknown number of") && !self.unknown {
-            self.unknown = true;
-            self.wording = note.into();
-        }
     }
 
-    fn notice(self) -> String {
-        let Self { layers, first, note, total, unknown, wording } = self;
-        if layers == 1 {
-            return format!("{first}: {note}");
+    /// What is said: the first layer's note for one layer; for several, or for one whose notes of
+    /// the kind were joined, the tally's words with the total, or, for notes that count nothing,
+    /// the note they all said.
+    fn notice(self) -> rustgis_data::loss::Note {
+        let Self { layers, first, note, total, merged, loss } = self;
+        if layers == 1 && !merged {
+            return note.prefixed(&first);
         }
-        let note = if let Some((provider, _, tail)) = counted_conversion_loss(if unknown { &wording } else { &note })
-            && (total.is_some() || unknown)
-        {
-            let count = total.filter(|_| !unknown).map_or_else(|| "an unknown number of".into(), |n| n.to_string());
-            if provider.is_empty() { format!("{count} {tail}") } else { format!("{provider}: {count} {tail}") }
-        } else if unknown {
-            format!("{note} (count shown is {first}'s; the total is unknown)")
-        } else if shows_count(&note) {
-            format!("{note} (count shown is {first}'s)")
-        } else {
-            note
-        };
-        format!("{layers} layers: {note}; first: {first}")
+        let tally = note.tally.map(|tally| Box::new(rustgis_data::loss::Tally { count: total, ..*tally }));
+        let text = tally.as_deref().map_or(note.text, rustgis_data::loss::Tally::text);
+        let text = if layers == 1 { format!("{first}: {text}") } else { format!("{layers} layers: {text}; first: {first}") };
+        rustgis_data::loss::Note { text, loss, tally }
     }
 }
 
-/// Says fresh opening losses once per kind, summing leading provider counts only when all are
-/// known, and saved-conversion fallbacks once with the layer count and first failure. Ordinary
-/// source notes are not opening conversion diagnostics.
+/// Says fresh opening losses once per kind, adding up their counts only when all are known, and
+/// saved-conversion fallbacks once with the layer count and first failure. Notes are grouped by
+/// what they count ([`rustgis_data::loss::Tally`]) and their code, never by their words; notes
+/// that count nothing are grouped only with the same note. Ordinary source notes are not opening
+/// conversion diagnostics.
 pub(crate) fn say_conversion_fallbacks(s: &mut Session) {
     let mut fallback: Option<(usize, String, String)> = None;
-    let mut losses = std::collections::BTreeMap::<(String, String), ConversionLoss>::new();
+    let mut said = Vec::new();
     for l in s.project.maps.iter_mut().flat_map(|m| &mut m.layers) {
         let Some(source) = l.source.as_mut() else { continue };
         if let Some(note) = source.take_conversion_fallback() {
@@ -244,27 +211,9 @@ pub(crate) fn say_conversion_fallbacks(s: &mut Session) {
                 None => fallback = Some((1, l.name.clone(), note)),
             }
         }
-        let mut seen = std::collections::BTreeSet::new();
-        for note in source.take_conversion_notes() {
-            // Source layer names and feature counts vary within a loss kind. Count affected
-            // layers once each and total leading feature/row counts across those layers.
-            let kind = [
-                "Z or M coordinates",
-                "another geometry type",
-                "rows without a geometry",
-                "no declared coordinate system",
-                "rows could not be read while checking the replacement",
-                "Integer overflow",
-            ]
-            .into_iter()
-            .find(|kind| note.contains(*kind))
-            // An unlisted GDAL warning, without its per-layer occurrence count.
-            .unwrap_or_else(|| note.rsplit_once(" (").filter(|(_, tail)| tail.ends_with("occurrence(s))")).map_or(&note, |(base, _)| base));
-            let provider = note.split_once(": ").map_or("", |(provider, _)| provider);
-            let key = (provider.to_owned(), kind.to_owned());
-            if seen.insert(key.clone()) {
-                losses.entry(key).and_modify(|loss| loss.add(&note)).or_insert_with(|| ConversionLoss::new(&l.name, note));
-            }
+        let notes = source.take_conversion_notes();
+        if !notes.is_empty() {
+            said.push((l.name.clone(), notes));
         }
     }
     if let Some((count, name, note)) = fallback {
@@ -275,9 +224,51 @@ pub(crate) fn say_conversion_fallbacks(s: &mut Session) {
         };
         s.notify(text, false);
     }
-    for loss in losses.into_values() {
-        s.notify(loss.notice(), false);
+    for note in conversion_notices(said) {
+        s.say(note);
     }
+}
+
+/// The notices for each layer's opening notes: one per kind of loss, a layer counted once for
+/// each.
+fn conversion_notices(layers: Vec<(String, rustgis_data::loss::Notes)>) -> Vec<rustgis_data::loss::Note> {
+    use rustgis_data::loss::{Counted, Finder};
+    type Key = (Option<(Finder, Counted)>, Option<String>, Option<&'static str>);
+    let mut losses = std::collections::BTreeMap::<Key, ConversionLoss>::new();
+    for (name, notes) in layers {
+        // A layer's notes of one kind are added up first, so the layer joins its kind once.
+        let mut mine = std::collections::BTreeMap::<Key, (rustgis_data::loss::Note, Option<u64>, bool)>::new();
+        for note in notes {
+            // A tallied note by what it counts alone: a known count and an unknown one of the
+            // same kind are one loss, its total unknown.
+            let key: Key = match &note.tally {
+                Some(t) => (Some((t.by, t.counted.clone())), None, None),
+                None => (None, Some(note.text.clone()), note.loss.map(|c| c.spec().id)),
+            };
+            let amount = note.tally.as_ref().and_then(|t| t.count);
+            match mine.get_mut(&key) {
+                // The same words, said twice, are one note.
+                Some(_) if key.1.is_some() => {}
+                Some((first, total, merged)) => {
+                    *total = total.zip(amount).and_then(|(total, amount)| total.checked_add(amount));
+                    *merged = true;
+                    first.loss = first.loss.or(note.loss);
+                }
+                None => {
+                    mine.insert(key, (note, amount, false));
+                }
+            }
+        }
+        for (key, (note, amount, merged)) in mine {
+            match losses.get_mut(&key) {
+                Some(loss) => loss.add(amount, note.loss),
+                None => {
+                    losses.insert(key, ConversionLoss::new(&name, note, amount, merged));
+                }
+            }
+        }
+    }
+    losses.into_values().map(ConversionLoss::notice).collect()
 }
 
 /// Why a block with `extent` can't be drawn on the DEM `dem` (its name, its box and its footprint,
@@ -291,7 +282,7 @@ pub(super) fn off_dem(extent: Option<[f64; 4]>, dem: Option<&(String, Option<[f6
             let d = (*footprint)?;
             (e[2] <= d[0] || e[0] >= d[2] || e[3] <= d[1] || e[1] >= d[3]).then(|| {
                 format!(
-                    "block's extent doesn't overlap '{n}' (its corners are [{:.0}, {:.0}, {:.0}, {:.0}] in Web Mercator metres)",
+                    "the block's box doesn't overlap '{n}', whose footprint spans [{:.0}, {:.0}, {:.0}, {:.0}] in Web Mercator metres",
                     d[0], d[1], d[2], d[3]
                 )
             })
@@ -337,7 +328,7 @@ fn reset(s: &mut Session, p: Project) {
     s.wait_in_place_reads();
     // What reading a raster left out (a colour table, names, a sidecar's scale) is said again as
     // the project opens, as when it was added. One still read in the background isn't here yet.
-    let mut lost: Vec<(String, String)> = Vec::new();
+    let mut lost: Vec<(String, rustgis_data::loss::Note)> = Vec::new();
     for l in s.project.maps.iter_mut().flat_map(|m| &mut m.layers) {
         if let Some(rl) = &mut l.raster {
             lost.extend(rl.lost_unsaid().into_iter().map(|what| (l.name.clone(), what)));
@@ -363,9 +354,14 @@ fn reset(s: &mut Session, p: Project) {
         };
         let Some(e) = t.block.as_ref().and_then(|b| {
             b.check().err().or_else(|| {
-                (over_tiles && b.extent.is_none())
+                (over_tiles && !b.own_box())
                     .then(|| "over elevation tiles a block needs an extent box [xmin, ymin, xmax, ymax]".to_string())
-                    .or_else(|| off_dem(b.extent, dem.as_ref()))
+                    // A block cut to polygons off its DEM is kept, for when they change: the
+                    // landing check after the project opens says it (`terrain_blocks`).
+                    .or_else(|| {
+                        let polygons = matches!(b.shape, rustgis_map::view::BlockShape::Polygon { .. });
+                        (!polygons).then(|| off_dem(super::terrain_blocks::own_box(m, b), dem.as_ref())).flatten()
+                    })
             })
         }) else {
             continue;
@@ -403,17 +399,83 @@ fn reset(s: &mut Session, p: Project) {
             rustgis_render::terrain::walls_layer(m, l).is_none().then(|| format!("{} ('{l}')", m.name))
         })
         .collect();
+    // A block cut to polygons (#2318) whose layer is missing or picks no polygon with an area
+    // isn't drawn: said, and kept, so a polygon layer of that name, or an edit, brings it back.
+    // One whose outline was simplified to stay under 65 535 sides is said as `map.terrain` says
+    // it. Each outline is read once.
+    let (mut uncut, mut simplified) = (Vec::new(), Vec::new());
+    for m in &s.project.maps {
+        let Some(rustgis_map::view::BlockShape::Polygon { layer, filter }) =
+            m.view.terrain.as_ref().and_then(|t| t.block.as_ref()).map(|b| &b.shape)
+        else {
+            continue;
+        };
+        let Some(o) = rustgis_render::terrain::Outline::of(m, layer, filter.as_deref()) else {
+            uncut.push(format!("{} ('{layer}')", m.name));
+            continue;
+        };
+        simplified.extend(super::view::outline_simplified(layer, &o).map(|said| format!("{}: {said}", m.name)));
+    }
+    match simplified.as_slice() {
+        [] => {}
+        [one] => s.notify(one.clone(), false),
+        _ => s.notify(
+            format!("{} block diagrams cut to polygons have simplified outlines: {}", simplified.len(), simplified.join("; ")),
+            false,
+        ),
+    }
+    if !uncut.is_empty() {
+        s.notify(
+            format!(
+                "{} block diagram{} cut to a layer that is missing, isn't a polygon layer, holds its features only a view at a time, shares its name with another layer or picks no polygon with an area, so no block is drawn: {}",
+                uncut.len(),
+                if uncut.len() == 1 { "" } else { "s" },
+                uncut.join(", ")
+            ),
+            false,
+        );
+        super::terrain_blocks::told_uncut(s);
+    }
     match plain.as_slice() {
         [] => {}
         [one] => s.notify(
-            format!("{one}: the block diagram's walls layer is missing, not a polygon layer, read a view at a time or of a name another layer shares, so its walls are one colour"),
+            format!("{one}: the block diagram's walls layer is missing, isn't a polygon layer, holds its features only a view at a time, or shares its name with another layer, so its walls are one colour"),
             false,
         ),
         _ => s.notify(
             format!(
-                "{} block diagrams have a walls layer missing, not a polygon layer, read a view at a time or of a name another layer shares, so their walls are one colour: {}",
+                "{} block diagrams have a walls layer that is missing, isn't a polygon layer, holds its features only a view at a time, or shares its name with another layer, so their walls are one colour: {}",
                 plain.len(),
                 plain.join(", ")
+            ),
+            false,
+        ),
+    }
+    // A block's water bed (#2434) that is missing, isn't a raster layer or shares its name with
+    // another layer gives no floor (`block::water_runs` reads it as the terrain command takes it):
+    // said, and kept, so a raster layer of that name brings it back.
+    let unread: Vec<String> = s
+        .project
+        .maps
+        .iter()
+        .filter_map(|m| {
+            let bed = m.view.terrain.as_ref()?.block.as_ref()?.water.as_ref()?.bed.as_ref()?;
+            let mut named = m.layers.iter().filter(|l| l.name.eq_ignore_ascii_case(bed));
+            let read = named.next().filter(|l| l.raster.is_some()).is_some() && named.next().is_none();
+            (!read).then(|| format!("{} ('{bed}')", m.name))
+        })
+        .collect();
+    match unread.as_slice() {
+        [] => {}
+        [one] => s.notify(
+            format!("{one}: the block's water bed is missing, isn't a raster layer, or shares its name with another layer, so its walls show the water down to its depth or field (none without either)"),
+            false,
+        ),
+        _ => s.notify(
+            format!(
+                "{} block diagrams have a water bed that is missing, isn't a raster layer, or shares its name with another layer, so their walls show the water down to its depth or field (none without either): {}",
+                unread.len(),
+                unread.join(", ")
             ),
             false,
         ),
@@ -444,6 +506,120 @@ fn reset(s: &mut Session, p: Project) {
                     "{} maps have a terrain water layer read a view at a time, so their water was dropped: {}; load all their features and set the water again",
                     streamed_water.len(),
                     maps.join(", ")
+                ),
+                false,
+            );
+        }
+    }
+    // The water's level field (#1915) and the block's water depth field (#2317) are numeric fields
+    // of the water layer, as `map.terrain` checks them: one the layer lost, or holds as text, since
+    // the project was saved (its data replaced outside RustGIS) is cleared and said, as
+    // `edit.deleteField` does. A field matching but for case is kept; a water layer that isn't
+    // there is left alone (the water keeps its name for a layer of that name).
+    let (mut levels, mut depths) = (Vec::new(), Vec::new());
+    for m in s.project.maps.iter_mut() {
+        let Some(t) = m.view.terrain.as_ref() else { continue };
+        let Some(w) = t.water.as_ref() else { continue };
+        let Some(l) = m.layer_by_name(&w.layer) else { continue };
+        let numeric = |f: &str| l.dataset.field_index(f).and_then(|i| l.dataset.fields.get(i)).is_some_and(|f| f.ty.is_numeric());
+        let level = w.level.clone().filter(|f| !numeric(f));
+        // The block's own depth, or its bed (#2434), takes the field's place; else no water.
+        let depth = t
+            .block
+            .as_ref()
+            .and_then(|b| b.water.as_ref())
+            .and_then(|bw| bw.field.clone().filter(|f| !numeric(f)).map(|f| (f, bw.depth, bw.bed.clone())));
+        let layer = l.name.clone();
+        let Some(t) = m.view.terrain.as_mut() else { continue };
+        if let Some(field) = level {
+            if let Some(w) = t.water.as_mut() {
+                w.level = None;
+            }
+            levels.push((m.name.clone(), field, layer.clone()));
+        }
+        if let Some((field, d, bed)) = depth {
+            if let Some(b) = t.block.as_mut() {
+                if d.is_some() || bed.is_some() {
+                    if let Some(bw) = b.water.as_mut() {
+                        bw.field = None;
+                    }
+                } else {
+                    b.water = None;
+                }
+            }
+            depths.push((m.name.clone(), field, layer, d, bed));
+        }
+    }
+    let lit = |s: &String| -> NoticeText { s.clone().into() };
+    match levels.as_slice() {
+        [] => {}
+        [(map, field, layer)] => s.notify_text(
+            NoticeText::format(
+                "{map}: the terrain's water level field '{field}' isn't a numeric field of '{layer}', so its lakes lie at their shores' lowest heights",
+                [("map", lit(map)), ("field", lit(field)), ("layer", lit(layer))],
+            ),
+            false,
+        ),
+        _ => {
+            let maps = NoticeText::list(levels.iter().map(|(map, field, layer)| {
+                NoticeText::format("{map} ('{field}' of '{layer}')", [("map", lit(map)), ("field", lit(field)), ("layer", lit(layer))])
+            }));
+            s.notify_text(
+                NoticeText::format(
+                    "{count} maps have a terrain water level field that isn't a numeric field of their water layer, so their lakes lie at their shores' lowest heights: {maps}",
+                    [("count", levels.len().to_string().into()), ("maps", maps)],
+                ),
+                false,
+            );
+        }
+    }
+    match depths.as_slice() {
+        [] => {}
+        [(map, field, layer, d, bed)] => {
+            let (key, mut args) = match (d, bed) {
+                (Some(d), Some(bed)) => (
+                    "{map}: the block's water depth field '{field}' isn't a numeric field of '{layer}', so its walls show the bed '{bed}' where it has heights and the water {depth} m deep elsewhere",
+                    vec![("bed", lit(bed)), ("depth", d.to_string().into())],
+                ),
+                (Some(d), None) => (
+                    "{map}: the block's water depth field '{field}' isn't a numeric field of '{layer}', so its walls show all the water {depth} m deep",
+                    vec![("depth", d.to_string().into())],
+                ),
+                (None, Some(bed)) => (
+                    "{map}: the block's water depth field '{field}' isn't a numeric field of '{layer}', so its walls show water only where the bed '{bed}' has heights",
+                    vec![("bed", lit(bed))],
+                ),
+                (None, None) => (
+                    "{map}: the block's water depth field '{field}' isn't a numeric field of '{layer}', so its walls show no water",
+                    vec![],
+                ),
+            };
+            args.extend([("map", lit(map)), ("field", lit(field)), ("layer", lit(layer))]);
+            s.notify_text(NoticeText::format(key, args), false);
+        }
+        _ => {
+            let maps = NoticeText::list(depths.iter().map(|(map, field, layer, d, bed)| {
+                let args = [("map", lit(map)), ("field", lit(field)), ("layer", lit(layer))];
+                match (d, bed) {
+                    (Some(d), Some(bed)) => NoticeText::format(
+                        "{map} ('{field}' of '{layer}', its walls showing the bed '{bed}' where it has heights and the water {depth} m deep elsewhere)",
+                        args.into_iter().chain([("bed", lit(bed)), ("depth", d.to_string().into())]),
+                    ),
+                    (Some(d), None) => NoticeText::format(
+                        "{map} ('{field}' of '{layer}', its walls showing all the water {depth} m deep)",
+                        args.into_iter().chain([("depth", d.to_string().into())]),
+                    ),
+                    (None, Some(bed)) => NoticeText::format(
+                        "{map} ('{field}' of '{layer}', its walls showing water only where the bed '{bed}' has heights)",
+                        args.into_iter().chain([("bed", lit(bed))]),
+                    ),
+                    (None, None) => NoticeText::format("{map} ('{field}' of '{layer}', its walls showing no water)", args),
+                }
+            }));
+            s.notify_text(
+                NoticeText::format(
+                    "{count} maps have a block water depth field that isn't a numeric field of their water layer: {maps}",
+                    [("count", depths.len().to_string().into()), ("maps", maps)],
                 ),
                 false,
             );
@@ -515,20 +691,25 @@ fn open(s: &mut Session, p: &Value) -> CmdResult {
     let origin = if is_package { path.canonicalize() } else { std::path::absolute(&path) }
         .map_err(|error| format!("{}: {error}", path.display()))?;
     super::connections::clear_active();
-    let proj = (|| {
+    // What it names is held within this as it is read, before anything it names is read.
+    let reach = s.file_reach(p);
+    let proj = (|| -> Result<_, String> {
         if is_field {
             let bytes = crate::project::read_file(&path, MAX_PACKAGE)?;
             let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-            let (dir, text) = super::field::unpack(&bytes, &stem)?;
-            super::field::project_in(&text, &dir)
+            let (dir, text, notes) = super::field::unpack(&bytes, &stem)?;
+            let (proj, named) = super::field::project_in_within(&text, &dir, reach)?;
+            Ok((proj, named, notes))
         } else if is_package {
             let bytes = crate::project::read_file(&path, MAX_PACKAGE)?;
-            Project::from_import_json(&super::items::package_text(&bytes)?, None)
+            let (proj, named) = Project::from_import_json_within(&super::items::package_text(&bytes)?, None, reach)?;
+            Ok((proj, named, Vec::new()))
         } else {
-            Project::load(&path)
+            let (proj, named) = Project::load_within(&path, Some(reach))?;
+            Ok((proj, named, Vec::new()))
         }
     })();
-    let proj = match proj {
+    let (proj, named, notes) = match proj {
         Ok(proj) => proj,
         Err(error) => {
             super::connections::restore_active(s);
@@ -536,7 +717,20 @@ fn open(s: &mut Session, p: &Value) -> CmdResult {
         }
     };
     reset(s, proj);
-    unlink_partial_copies(s, is_field);
+    // The rows a package from home gave are kept on this device. The app keeps them on a thread of
+    // its own (it runs `offline.keepRows` next); a script or the command line keeps them here.
+    #[cfg(not(target_arch = "wasm32"))]
+    let window = s.statistics_window_thread == Some(std::thread::current().id());
+    #[cfg(target_arch = "wasm32")]
+    let window = true;
+    if s.project.given.is_some()
+        && !window
+        && let Err(e) = super::field_changes::keep_rows(s, &Value::Null)
+    {
+        s.warn(e);
+    }
+    let legacy_field = is_package && legacy_field_package(&s.project);
+    unlink_partial_copies(s, is_field || legacy_field);
     // A package opens as a new, unsaved project (saving writes a plain project file).
     if !is_package {
         name_from_file(s, &path);
@@ -548,15 +742,28 @@ fn open(s: &mut Session, p: &Value) -> CmdResult {
         s.path = Some(origin);
     }
     s.notify(format!("Opened {}", s.project.name), false);
+    named.say(s, &format!("the project '{}'", s.project.name));
+    for note in notes {
+        s.warn(note);
+    }
     super::connections::resolve_project(s);
     super::connections::note_waiting(s);
     Ok(Value::Null)
 }
 
+/// Before `field_origin`, the field writer named the project after the area and put only
+/// its `<area> (offline)` map in it, without any saved offline areas. Use that signature
+/// for packages even when the extension or the archive's README is unavailable.
+fn legacy_field_package(project: &Project) -> bool {
+    project.field_origin.is_none()
+        && project.offline_areas.is_empty()
+        && matches!(project.maps.as_slice(), [map] if map.name.strip_suffix(super::field::OFFLINE) == Some(project.name.as_str()))
+}
+
 /// Unlinks the maps of the project just opened that hold only some of a table's rows from the
 /// GeoPackage or PostGIS tables they were loaded from, as offline copies made now are, and says so:
 /// every map of a field project (`field`, opened from a field package, or one with a field
-/// origin), else a home project's offline maps (`<area> (offline)`). Saved before offline copies
+/// origin), else a home project's offline maps. Saved before offline copies
 /// were unlinked, they would delete from the table every row they lack.
 fn unlink_partial_copies(s: &mut Session, field: bool) {
     if field || s.project.field_origin.is_some() {
@@ -568,11 +775,16 @@ fn unlink_partial_copies(s: &mut Session, field: bool) {
     }
 }
 
+/// Opens project JSON, including a browser package's extracted project. Package imports skip
+/// saved secret restoration and protect legacy field copies without needing their archive.
 fn open_text(s: &mut Session, p: &Value) -> CmdResult {
     let text = super::ps(p, "text").ok_or("text is required")?;
+    let package = super::b(p, "package").unwrap_or(false);
     super::connections::clear_active();
-    let proj = if super::b(p, "package").unwrap_or(false) { Project::from_import_json(text, None) } else { Project::from_json(text) };
-    let proj = match proj {
+    // What it names is held within this as it is read, before anything it names is read.
+    let reach = s.file_reach(p);
+    let proj = if package { Project::from_import_json_within(text, None, reach) } else { Project::from_json_within(text, reach) };
+    let (proj, named) = match proj {
         Ok(proj) => proj,
         Err(error) => {
             super::connections::restore_active(s);
@@ -580,13 +792,15 @@ fn open_text(s: &mut Session, p: &Value) -> CmdResult {
         }
     };
     reset(s, proj);
-    unlink_partial_copies(s, false);
+    let legacy_field = package && legacy_field_package(&s.project);
+    unlink_partial_copies(s, legacy_field);
     // The browser opens files by name and contents: the name still names the project.
     if let Some(file) = super::ps(p, "fileName") {
         name_from_file(s, std::path::Path::new(file));
     }
     s.path = None;
     s.notify(format!("Opened {}", s.project.name), false);
+    named.say(s, &format!("the project '{}'", s.project.name));
     super::connections::resolve_project(s);
     super::connections::note_waiting(s);
     Ok(Value::Null)
@@ -605,6 +819,9 @@ fn write(s: &mut Session, path: PathBuf) -> CmdResult {
         let ext = path.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
         return Err(if ext == crate::project::PACKAGE_EXTENSION {
             "a project saves to a .rgis file; Package Project (project.package) writes a .rgispkg package".into()
+        } else if ext.is_empty() || ext == crate::project::EXTENSION {
+            // `foo.` and `a.rgis.` end in a bare dot; `atlas.rgis/` names a folder.
+            "a project saves to a .rgis file".into()
         } else {
             format!("a project saves to a .rgis file, not a .{ext} one")
         });
@@ -615,10 +832,10 @@ fn write(s: &mut Session, path: PathBuf) -> CmdResult {
     s.mark_saved();
     s.edit_counts.clear();
     let written = s.notice_mark();
-    s.notify_written(format!("Saved {}", path.display()), false);
+    s.notify_written(format!("Saved {}", path.display()));
     crate::durable::notify(s, &report);
     for note in construction_notes {
-        s.notify(note, false);
+        s.say(note);
     }
     s.retain_written_notices(written);
     s.path = Some(destination);
@@ -662,6 +879,155 @@ fn rename(s: &mut Session, p: &Value) -> CmdResult {
     Ok(Value::Null)
 }
 
+/// Sets the project's coordinate system and whether the first layer added gives it one. Maps
+/// and layers already in the project keep their own systems: it is what new ones start in.
+fn coordinate_system(s: &mut Session, p: &Value) -> CmdResult {
+    let given = p.get("crs");
+    let from_first = p.get("fromFirstLayer").filter(|v| !v.is_null());
+    if given.is_none() && from_first.is_none() {
+        return Err("give crs, fromFirstLayer or both".into());
+    }
+    let crs = match given {
+        None => s.project.coordinate_system,
+        Some(Value::Null) => None,
+        Some(Value::String(t)) if t.trim().is_empty() => None,
+        Some(Value::String(t)) => {
+            Some(rustgis_data::raster::Crs::parse(super::within("crs", "a coordinate system", t, 64 * 1024)?.as_str())?)
+        }
+        Some(_) => return Err("crs is a coordinate system's code, WKT or PROJ string, or null".into()),
+    };
+    let from_first = match from_first {
+        None => s.project.crs_from_first_layer,
+        Some(v) => v.as_bool().ok_or("fromFirstLayer is true or false")?,
+    };
+    s.project.coordinate_system = crs;
+    s.project.crs_from_first_layer = from_first;
+    // A system chosen, or the option off: rasters waiting for their pixels were added before it,
+    // and give none later (cleared again, or the option on again).
+    if crs.is_some() || !from_first {
+        s.project.first_layer.settle();
+    }
+    Ok(project_crs_json(&s.project))
+}
+
+/// Text `crs` reads back as the same system: an EPSG or ESRI code, else a custom system's WKT when
+/// it was given one (its PROJ definition alone can leave out what places points, such as angles in
+/// grads), else its PROJ definition.
+pub fn crs_text(crs: rustgis_data::raster::Crs) -> String {
+    let label = crs.label();
+    if label.starts_with("ESRI:") { label } else { crs.definition_text() }
+}
+
+/// The project's coordinate system as commands give it: text that `crs` reads back as the same
+/// system ([`crs_text`]), its name, whether a map can be drawn in it, and whether the first layer
+/// added gives it one.
+pub(crate) fn project_crs_json(project: &crate::project::Project) -> Value {
+    let crs = project.coordinate_system;
+    json!({
+        "crs": crs.map(crs_text),
+        "label": crs.map(|c| c.label()),
+        "mapsCanUse": crs.map(|c| super::navigate::map_projection_for(c).is_ok()),
+        "fromFirstLayer": project.crs_from_first_layer,
+    })
+}
+
+/// Commands that add data from outside the project without being under Home › Add.
+const ADDS_DATA: &[&str] = &["map.import", "layer.paste", "offline.open"];
+
+/// The layers in the project before a step that adds data (a command of Home › Add: a file, a
+/// URL, a service, a database; or [`ADDS_DATA`]), when the project is to take its coordinate
+/// system from the first layer added ([`Project::crs_from_first_layer`]) and has none yet; else
+/// `None`, and nothing is looked at. A tool's output isn't a layer added: a raster made from one
+/// whose system was assumed would name WGS 84 as if it had been given. Undo and Redo change
+/// nothing (they are views of history), and a project opened or started brings its own setting.
+/// A raster added with its pixels still to come (read in place, or from a server) says no system
+/// until they land: [`take_first_layer_system`] keeps it waiting, and any later step that changes
+/// the project, not only one adding data, looks at those waiting.
+///
+/// [`Project::crs_from_first_layer`]: crate::project::Project::crs_from_first_layer
+pub(crate) fn first_layer_watch(s: &Session, spec: &crate::CommandSpec) -> Option<FirstLayerWatch> {
+    let p = &s.project;
+    if !spec.mutates || !p.crs_from_first_layer || p.coordinate_system.is_some() {
+        return None;
+    }
+    let adds_data = spec.location.starts_with("Home › Add") || ADDS_DATA.contains(&spec.id);
+    if !adds_data && p.first_layer.pending.is_empty() {
+        return None;
+    }
+    let waiting = &p.first_layer.pending;
+    let before =
+        p.maps.iter().flat_map(|m| m.layers.iter()).map(rustgis_map::Layer::instance_id).filter(|id| !waiting.contains(id)).collect();
+    Some(FirstLayerWatch { opened: s.opened, before, adds_data })
+}
+
+/// What [`first_layer_watch`] saw before a step, for [`take_first_layer_system`] after it.
+pub(crate) struct FirstLayerWatch {
+    opened: u64,
+    before: std::collections::HashSet<u64>,
+    /// The step adds data: the layers it added are looked at, besides the rasters waiting.
+    adds_data: bool,
+}
+
+/// The coordinate system a layer says it is in: a raster's, or the one a feature layer was read
+/// in. `None` for a layer whose file named none: a feature layer taken for longitude/latitude, a
+/// raster read as WGS 84 because its coordinates look like degrees, a scan not yet placed.
+pub fn layer_system(l: &rustgis_map::Layer) -> Option<rustgis_data::raster::Crs> {
+    match &l.raster {
+        Some(r) => r.data.as_ref().filter(|d| d.georeferenced && !d.crs_assumed).map(|d| d.crs),
+        None => l.dataset.crs,
+    }
+}
+
+/// After a step: the project takes the coordinate system of the first layer it added that has
+/// one, in the maps' order, and says so ([`first_layer_watch`]). Each layer is looked at once, by
+/// the innermost step that added it, so a step around it (a script and its lines) doesn't take it
+/// again; rasters whose pixels are still to come wait. What was looked at is kept with the project
+/// ([`crate::project::FirstLayerSeen`]), so Undo and a rolled-back command restore it.
+pub(crate) fn take_first_layer_system(s: &mut Session, FirstLayerWatch { opened, before, adds_data }: &FirstLayerWatch) {
+    if s.opened != *opened || !s.project.crs_from_first_layer || s.project.coordinate_system.is_some() {
+        return;
+    }
+    let p = &mut s.project;
+    let (mut found, mut waiting) = (None, Vec::new());
+    for l in p.maps.iter().flat_map(|m| m.layers.iter()) {
+        let id = l.instance_id();
+        let candidate = if *adds_data { !before.contains(&id) } else { p.first_layer.pending.contains(&id) };
+        if !candidate || p.first_layer.considered.contains(&id) {
+            continue;
+        }
+        if l.raster.as_ref().is_some_and(|r| r.data.is_none()) {
+            waiting.push(id);
+            continue;
+        }
+        p.first_layer.considered.insert(id);
+        if found.is_none() {
+            found = layer_system(l).map(|crs| (crs, l.name.clone()));
+        }
+    }
+    // Waiting: those still to come, and only layers still in the project (Undo restores the list
+    // with a layer it brings back).
+    let present: std::collections::HashSet<u64> =
+        p.maps.iter().flat_map(|m| m.layers.iter()).map(rustgis_map::Layer::instance_id).collect();
+    let considered = &p.first_layer.considered;
+    p.first_layer.pending.retain(|id| present.contains(id) && !considered.contains(id));
+    for id in waiting {
+        if !p.first_layer.pending.contains(&id) {
+            p.first_layer.pending.push(id);
+        }
+    }
+    if let Some((crs, name)) = found {
+        p.coordinate_system = Some(crs);
+        p.first_layer.settle();
+        s.notify(
+            format!(
+                "The project's coordinate system is now {}, from layer '{name}': new maps are drawn in it and new layers held in it",
+                crs.label()
+            ),
+            false,
+        );
+    }
+}
+
 /// Picks the map tool: a Create tool needs a layer of its kind selected, and the tools that
 /// change features (Edit Vertices, Cut Polygon, Reshape) need editing on.
 fn set_tool(s: &mut Session, p: &Value) -> CmdResult {
@@ -697,6 +1063,14 @@ fn parse_tool(p: &Value) -> Result<Tool, String> {
     Tool::from_code(name).ok_or_else(|| format!("unknown tool '{name}'"))
 }
 
+/// A transparency (or any `f32` setting) for JSON, rounded to 4 decimals: widened as it is, 33.3
+/// would read 33.299999237060547 to the Assistant and plugins.
+pub(crate) fn percent(v: f32) -> Value {
+    let wide = f64::from(v);
+    let rounded = (wide * 10_000.0).round() / 10_000.0;
+    json!(if rounded.is_finite() { rounded } else { wide })
+}
+
 /// A longitude/latitude extent as `[west, south, east, north]`, or null when there is none.
 pub(crate) fn bbox(e: rustgis_geom::Extent) -> Value {
     // Rounded outwards, so the bounds still hold every coordinate.
@@ -707,6 +1081,8 @@ pub(crate) fn bbox(e: rustgis_geom::Extent) -> Value {
 /// Everything about the open project in one call (the AI Assistant's and MCP's `list_layers`).
 /// Layers are in table-of-contents order, top first. `nameFilter` keeps the layers and tables
 /// whose name holds it (ignoring case); `includeFields: false` leaves out their fields.
+/// A feature layer's `features` is its size: for a layer read in place (`streamed`) its source's
+/// total, `null` when the source doesn't say or isn't open; `loaded` is what is in memory now.
 /// Project inventory; additive element addresses leave existing map-frame summaries intact.
 fn info(s: &mut Session, p: &Value) -> CmdResult {
     let filter = ps(p, "nameFilter").map(|f| f.trim().to_lowercase()).filter(|f| !f.is_empty());
@@ -737,8 +1113,8 @@ fn info(s: &mut Session, p: &Value) -> CmdResult {
                     "missing": rl.data.is_none(),
                 }),
                 None => json!({
-                    "id": l.id, "name": l.name, "type": l.geometry_type().label(), "features": l.dataset.features.len(),
-                    "visible": l.visible, "renderer": l.renderer.kind_label(), "selected": l.selection.len(),
+                    "id": l.id, "name": l.name, "type": l.geometry_type().label(), "features": l.feature_count(),
+                    "loaded": l.dataset.features.len(), "streamed": l.is_streamed(), "visible": l.visible, "renderer": l.renderer.kind_label(), "selected": l.selection.len(),
                     "definitionQuery": l.definition_query.as_deref().filter(|q| !q.trim().is_empty()),
                     // The text expression it labels by while that reads, as the map draws, else its field.
                     "labels": l.labels.enabled.then(|| {
@@ -753,7 +1129,7 @@ fn info(s: &mut Session, p: &Value) -> CmdResult {
             };
             if let Some(o) = v.as_object_mut() {
                 o.insert("group".into(), json!(m.group_of(l.id).map(|g| g.name.as_str())));
-                o.insert("transparency".into(), json!(l.transparency));
+                o.insert("transparency".into(), json!(percent(l.transparency)));
                 o.insert("source".into(), json!(source(l)));
                 o.insert("extent".into(), bbox(l.extent()));
                 if !fields {
@@ -785,6 +1161,7 @@ fn info(s: &mut Session, p: &Value) -> CmdResult {
     Ok(json!({
         "name": s.project.name,
         "path": s.path.as_ref().map(|p| p.display().to_string()),
+        "coordinateSystem": project_crs_json(&s.project),
         "unsaved": s.dirty(),
         "maps": s.project.maps.iter().map(|m| m.name.clone()).collect::<Vec<_>>(),
         "activeMap": m.name,
@@ -798,7 +1175,7 @@ fn info(s: &mut Session, p: &Value) -> CmdResult {
         "activeLayer": active,
         "layers": layers,
         "groups": m.groups.iter().map(|g| json!({
-            "id": g.id, "name": g.name, "visible": g.visible, "transparency": g.transparency,
+            "id": g.id, "name": g.name, "visible": g.visible, "transparency": percent(g.transparency),
             "minScale": g.min_scale, "maxScale": g.max_scale, "layers": g.children, "parent": g.parent,
         })).collect::<Vec<_>>(),
         // Web tile layers (XYZ, WMS, vector tiles, styles, archives), each drawn over the map layer
@@ -863,46 +1240,114 @@ fn save_as_inputs(input: &super::InputContext<'_>, p: &Value) -> Result<super::I
 #[cfg(test)]
 mod conversion_loss_tests {
     use super::*;
+    use rustgis_data::loss::{Counted, Finder, LossCode, Note, Notes, Tally};
 
-    #[test]
-    fn grouped_counts_sum_without_a_provider_and_uncounted_notes_take_no_qualifier() {
-        let mut loss = ConversionLoss::new("First", "3 rows could not be read while checking the replacement".into());
-        loss.add("4 rows could not be read while checking the replacement");
-        assert_eq!(loss.notice(), "2 layers: 7 rows could not be read while checking the replacement; first: First");
+    fn other(count: Option<u64>) -> Note {
+        let code = count.map(|_| LossCode::DroppedFeature);
+        Note::tallied(code, Tally::new(Finder::Gdal, Counted::OtherGeometryType, count))
+    }
 
-        let note = "GDAL: 'a' has no declared coordinate system; its coordinates were left unprojected";
-        let mut loss = ConversionLoss::new("First", note.into());
-        loss.add("GDAL: 'b' has no declared coordinate system; its coordinates were left unprojected");
-        assert_eq!(loss.notice(), format!("2 layers: {note}; first: First"));
+    fn zm(layer: &str, count: u64) -> Note {
+        Note::loss(LossCode::DroppedZm, format!("GDAL: '{layer}' contains Z or M coordinates on {count} source feature(s)"))
+            .with_tally(Tally::new(Finder::Gdal, Counted::ZmDropped, Some(count)))
+    }
 
-        let note = "GDAL: 'a' declares Z or M coordinates on 3 source feature(s); conversion keeps only XY coordinates";
-        let mut loss = ConversionLoss::new("First", note.into());
-        loss.add("GDAL: 'b' declares Z or M coordinates on 5 source feature(s); conversion keeps only XY coordinates");
-        assert_eq!(loss.notice(), format!("2 layers: {note} (count shown is First's); first: First"));
+    fn texts(notes: &[Note]) -> Vec<&str> {
+        notes.iter().map(|n| n.text.as_str()).collect()
     }
 
     #[test]
-    fn grouped_conversion_losses_keep_unknown_totals_in_either_order() {
-        let definite = "GDAL: 3 features of another geometry type were left out";
-        let unknown = "GDAL: an unknown number of features of another geometry type may have been left out";
-        for notes in [[definite, unknown], [unknown, definite]] {
-            let mut loss = ConversionLoss::new("First", notes[0].into());
-            loss.add(notes[1]);
-            let notice = loss.notice();
-            assert!(notice.starts_with("2 layers: GDAL: an unknown number of features of another geometry type"), "{notice}");
-            assert!(!notice.contains("GDAL: 3 "), "{notice}");
-            assert!(notice.contains("may have been left out") && !notice.contains("were left out"), "{notice}");
+    fn grouped_counts_sum_and_a_single_layer_keeps_its_note() {
+        let unread = |n| Note::tallied(None, Tally::new(Finder::Rustgis, Counted::UnreadableRows, Some(n)));
+        let mut loss = ConversionLoss::new("First", unread(3), Some(3), false);
+        loss.add(Some(4), None);
+        assert_eq!(loss.notice().text, "2 layers: 7 rows could not be read while checking the replacement; first: First");
+
+        let mut loss = ConversionLoss::new("First", other(Some(3)), Some(3), false);
+        loss.add(Some(4), Some(LossCode::DroppedFeature));
+        let notice = loss.notice();
+        assert_eq!(notice.text, "2 layers: GDAL: 7 features of another geometry type were left out; first: First");
+        assert_eq!(notice.loss, Some(LossCode::DroppedFeature));
+        assert_eq!(
+            ConversionLoss::new("First", other(Some(3)), Some(3), false).notice().text,
+            "First: GDAL: 3 features of another geometry type were left out"
+        );
+
+        let mut loss = ConversionLoss::new("First", zm("a", 3), Some(3), false);
+        loss.add(Some(5), Some(LossCode::DroppedZm));
+        assert_eq!(
+            loss.notice().text,
+            "2 layers: GDAL: 8 source feature(s) had Z or M coordinates; conversion keeps only XY coordinates; first: First"
+        );
+    }
+
+    #[test]
+    fn a_known_and_an_unknown_count_of_one_kind_are_one_notice_in_either_order() {
+        for counts in [[Some(3), None], [None, Some(3)]] {
+            let notices = conversion_notices(vec![
+                ("First".into(), Notes::from(vec![other(counts[0])])),
+                ("Second".into(), Notes::from(vec![other(counts[1])])),
+            ]);
+            assert_eq!(
+                texts(&notices),
+                ["2 layers: GDAL: an unknown number of features of another geometry type may have been left out; first: First"]
+            );
+            // The known count's loss is still in the group, so it keeps its code.
+            assert_eq!(notices[0].loss, Some(LossCode::DroppedFeature));
         }
     }
 
     #[test]
-    fn grouped_known_conversion_counts_sum_and_single_layers_stay_unchanged() {
-        let note = "GDAL: 3 features of another geometry type were left out";
-        let mut loss = ConversionLoss::new("First", note.into());
-        loss.add("GDAL: 4 features of another geometry type were left out");
-        assert_eq!(loss.notice(), "2 layers: GDAL: 7 features of another geometry type were left out; first: First");
+    fn notes_that_count_nothing_group_only_with_the_same_note() {
+        let notices = conversion_notices(vec![
+            ("A".into(), Notes::from(vec!["the same note", "only A's"])),
+            ("B".into(), Notes::from(vec!["the same note"])),
+        ]);
+        assert_eq!(texts(&notices), ["A: only A's", "2 layers: the same note; first: A"]);
+    }
 
-        let single = ConversionLoss::new("First", note.into());
-        assert_eq!(single.notice(), format!("First: {note}"));
+    #[test]
+    fn a_layers_notes_of_one_kind_add_up_before_it_joins_the_others() {
+        let overflow = |line: &str, n| {
+            Note::plain(format!("GDAL: {line} ({n} occurrence(s))")).with_tally(Tally::new(Finder::Gdal, Counted::IntegerOverflow, Some(n)))
+        };
+        let a = || Notes::from(vec![overflow("Integer overflow on 3000000000", 2), overflow("Integer overflow on 4000000000", 3)]);
+        assert_eq!(texts(&conversion_notices(vec![("A".into(), a())])), ["A: GDAL: 5 integer overflow warning(s)"]);
+        let notices =
+            conversion_notices(vec![("A".into(), a()), ("B".into(), Notes::from(vec![overflow("Integer overflow on 5000000000", 4)]))]);
+        assert_eq!(texts(&notices), ["2 layers: GDAL: 9 integer overflow warning(s); first: A"]);
+        // One line alone is said in GDAL's words.
+        let one = conversion_notices(vec![("B".into(), Notes::from(vec![overflow("Integer overflow on 5000000000", 4)]))]);
+        assert_eq!(texts(&one), ["B: GDAL: Integer overflow on 5000000000 (4 occurrence(s))"]);
+    }
+
+    /// The acceptance test of #2371: rewording or translating a note changes how many notices are
+    /// said, their codes and their totals not at all.
+    #[test]
+    fn rewording_the_notes_changes_no_grouping_code_or_total() {
+        let layers =
+            |reword: bool| {
+                let reworded = |n: Note| if reword { n.map_text(|t| format!("reworded: {}", t.len())) } else { n };
+                let crs =
+                    |layer: &str| {
+                        Note::loss(LossCode::AssumedCrs, format!("GDAL: '{layer}' has no declared coordinate system"))
+                            .with_tally(Tally::new(Finder::Gdal, Counted::NoDeclaredCrs, Some(1)))
+                    };
+                let duckdb = |n| Note::tallied(None, Tally::new(Finder::Duckdb, Counted::OtherGeometryType, Some(n)));
+                ["A", "B", "C"]
+                    .into_iter()
+                    .zip(1u64..)
+                    .map(|(name, n)| {
+                        let notes: Notes = [other(Some(n)), zm(name, n * 10), crs(name), duckdb(n)].into_iter().map(reworded).collect();
+                        (name.to_string(), notes)
+                    })
+                    .collect::<Vec<_>>()
+            };
+        let said = conversion_notices(layers(false));
+        let reworded = conversion_notices(layers(true));
+        assert_eq!(said.len(), 4, "{:?}", texts(&said));
+        assert_eq!(said, reworded, "grouped notices are said from their tallies");
+        assert!(texts(&said).contains(&"3 layers: GDAL: 6 features of another geometry type were left out; first: A"));
+        assert!(texts(&said).contains(&"3 layers: DuckDB: 6 rows of another geometry type were left out; first: A"));
     }
 }

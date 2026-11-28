@@ -83,10 +83,13 @@ pub fn read(file_name: &str, bytes: &[u8]) -> Result<Vec<Layer>> {
         duplicate_placemarks: 0,
         rows: Vec::new(),
         keys: Vec::new(),
+        string_keys: Default::default(),
         skipped: 0,
+        geometry_losses: GeometryLosses::default(),
     };
     r.collect_styles(doc.root());
     r.walk(doc.root(), &mut Vec::new(), 0);
+    r.collect_fields(doc.root());
     Ok(r.layers(&name))
 }
 
@@ -191,6 +194,7 @@ fn ground_overlays_within(file_name: &str, bytes: &[u8], budget: usize) -> Resul
 /// One placemark, before it's put in a layer.
 struct Row {
     geometry: Geometry,
+    id: Option<String>,
     name: Option<String>,
     description: Option<String>,
     folder: String,
@@ -210,11 +214,23 @@ struct Reader {
     rows: Vec<Row>,
     /// Extended data keys, in the order first seen.
     keys: Vec<String>,
+    /// Explicit string keys from retained points, lines and polygons, each bounded by MAX_KEYS.
+    string_keys: [HashSet<String>; 3],
     /// Extended data entries past the column cap.
     dropped_keys: usize,
     duplicate_entries: usize,
     duplicate_placemarks: usize,
     skipped: usize,
+    geometry_losses: GeometryLosses,
+}
+
+/// Resolve an explicit XML Schema string type by namespace, independent of the chosen prefix.
+/// KML's value element is already a schema string; the explicit annotation preserves an opaque
+/// identifier through readers that would otherwise infer numbers from ExtendedData values.
+fn explicit_string(n: &Node) -> bool {
+    let Some(ty) = n.attribute(("http://www.w3.org/2001/XMLSchema-instance", "type")) else { return false };
+    let (prefix, name) = ty.trim().split_once(':').map_or((None, ty.trim()), |(prefix, name)| (Some(prefix), name));
+    name == "string" && n.lookup_namespace_uri(prefix) == Some("http://www.w3.org/2001/XMLSchema")
 }
 
 fn local<'a>(n: &Node<'a, '_>) -> &'a str {
@@ -270,23 +286,109 @@ fn style_of(n: &Node) -> Style {
 }
 
 /// Coordinates: `lon,lat[,alt]` tuples separated by white space; malformed ones are dropped.
-/// `zm` is set when a tuple kept had an altitude other than 0 (KML's default), which is dropped.
-fn coords(s: &str, zm: &Cell<bool>) -> Vec<Coord> {
+/// `unreadable` counts rejected tuples. `zm` is set when a tuple kept had an altitude other than 0 (KML's default), which is dropped.
+fn coords(s: &str, zm: &Cell<bool>, unreadable: &Cell<usize>) -> Vec<Coord> {
     s.split_whitespace()
         .filter_map(|t| {
-            let mut it = t.split(',');
-            let x = it.next()?.trim().parse::<f64>().ok()?;
-            let y = it.next()?.trim().parse::<f64>().ok()?;
-            // Longitude/latitude, as KML always is.
-            if !((-180.0..=180.0).contains(&x) && (-90.0..=90.0).contains(&y)) {
-                return None;
+            let parsed = (|| {
+                let mut it = t.split(',');
+                let x = it.next()?.trim().parse::<f64>().ok()?;
+                let y = it.next()?.trim().parse::<f64>().ok()?;
+                if !crate::io::lon_lat_in_range(x, y) {
+                    return None;
+                }
+                if it.next().and_then(|z| z.trim().parse::<f64>().ok()).is_some_and(|z| z != 0.0) {
+                    zm.set(true);
+                }
+                Some(Coord::new(x, y))
+            })();
+            if parsed.is_none() {
+                unreadable.set(unreadable.get() + 1);
             }
-            if it.next().and_then(|z| z.trim().parse::<f64>().ok()).is_some_and(|z| z != 0.0) {
-                zm.set(true);
-            }
-            Some(Coord::new(x, y))
+            parsed
         })
         .collect()
+}
+
+/// Whether reading keeps a placemark that [`crate::interop::to_kml`] writes with geometry `g`:
+/// one with a point in range ([`coords`]), a line part of two such points, or a polygon whose
+/// outer ring has three ([`geometry`]). It is read into the layer of `g`'s kind.
+pub(crate) fn keeps(g: &Geometry) -> bool {
+    let kept = |c: &&Coord| crate::io::lon_lat_in_range(c.x, c.y);
+    match g {
+        Geometry::Point(c) => kept(&c),
+        Geometry::MultiPoint(v) => v.iter().any(|c| kept(&c)),
+        Geometry::Line(parts) => parts.iter().any(|p| p.iter().filter(kept).count() >= 2),
+        Geometry::Polygon(polys) => polys.iter().any(|rings| rings.first().is_some_and(|r| r.iter().filter(kept).count() >= 3)),
+    }
+}
+
+/// The vertices of a placemark reading keeps ([`keeps`]) that don't read back with it: those
+/// outside longitude/latitude ([`coords`]), and every vertex of a line part left with fewer than
+/// two, a ring with fewer than three, or a polygon whose outer ring is dropped ([`geometry`]).
+pub(crate) fn lost_vertices(g: &Geometry) -> usize {
+    let in_range = |p: &[Coord]| p.iter().filter(|c| crate::io::lon_lat_in_range(c.x, c.y)).count();
+    // A part reading keeps loses its vertices out of range; one it drops, all of them.
+    let part = |p: &[Coord], min: usize| {
+        let n = in_range(p);
+        if n >= min { p.len().saturating_sub(n) } else { p.len() }
+    };
+    match g {
+        Geometry::Point(_) => 0,
+        Geometry::MultiPoint(v) => v.len().saturating_sub(in_range(v)),
+        Geometry::Line(parts) => parts.iter().map(|p| part(p, 2)).sum(),
+        Geometry::Polygon(polys) => polys
+            .iter()
+            .map(|rings| match rings.split_first() {
+                Some((outer, inner)) if in_range(outer) >= 3 => part(outer, 3) + inner.iter().map(|r| part(r, 3)).sum::<usize>(),
+                _ => rings.iter().map(Vec::len).sum(),
+            })
+            .sum(),
+    }
+}
+
+/// Discards counted at their parsing seam, aggregated once per document.
+#[derive(Default)]
+struct GeometryLosses {
+    unreadable: Cell<usize>,
+    holes: usize,
+    short_lines: usize,
+    excess_points: usize,
+    polygons: usize,
+}
+
+impl GeometryLosses {
+    /// Adds a placemark's losses without repeating the document's notices per layer.
+    fn add(&mut self, other: &Self) {
+        self.unreadable.set(self.unreadable.get() + other.unreadable.get());
+        self.holes += other.holes;
+        self.short_lines += other.short_lines;
+        self.excess_points += other.excess_points;
+        self.polygons += other.polygons;
+    }
+
+    /// Emits one counted notice per kind, only for nonzero totals.
+    fn report(&self, name: &str, report: &mut ReadReport) {
+        use crate::loss::LossCode::{DroppedGeometry, DroppedRing};
+        // Each is a part left out of a kept placemark's geometry.
+        for (count, one, many, code) in [
+            (self.unreadable.get(), "unreadable KML coordinate tuple", "unreadable KML coordinate tuples", DroppedGeometry),
+            (self.holes, "unreadable KML polygon hole", "unreadable KML polygon holes", DroppedRing),
+            (
+                self.short_lines,
+                "KML line part with fewer than two usable coordinates",
+                "KML line parts with fewer than two usable coordinates",
+                DroppedGeometry,
+            ),
+            (self.excess_points, "excess KML Point coordinate tuple", "excess KML Point coordinate tuples", DroppedGeometry),
+            (self.polygons, "KML polygon without a usable outer ring", "KML polygons without a usable outer ring", DroppedGeometry),
+        ] {
+            if count > 0 {
+                let (subject, verb) = if count == 1 { (one, "was") } else { (many, "were") };
+                report.messages.push(crate::loss::Note::loss(code, format!("{name}: {count} {subject} {verb} left out")));
+            }
+        }
+    }
 }
 
 /// The parts of a geometry element: (points, lines, polygons), MultiGeometry flattened.
@@ -297,10 +399,11 @@ struct Parts {
     polygons: Vec<Vec<Vec<Coord>>>,
     /// An altitude other than 0 was dropped from the points, lines or polygons.
     zm: [Cell<bool>; 3],
+    losses: GeometryLosses,
 }
 
 /// Adds a geometry element's parts to `out` (MultiGeometry flattened, to `MAX_DEPTH`), marking
-/// altitudes dropped.
+/// altitudes and counting discarded coordinate tuples, holes and line parts.
 fn geometry(n: &Node, out: &mut Parts, depth: usize) {
     if depth > MAX_DEPTH {
         return;
@@ -308,13 +411,20 @@ fn geometry(n: &Node, out: &mut Parts, depth: usize) {
     match local(n) {
         // Altitudes count only for the parts kept.
         "Point" => {
-            // The first tuple that reads is the point; only its altitude counts.
-            let first = child_text(n, "coordinates").and_then(|c| {
-                c.split_whitespace().find_map(|t| {
+            // Keep the first usable tuple and its altitude; count each tuple discarded.
+            let mut first = None;
+            if let Some(c) = child_text(n, "coordinates") {
+                for t in c.split_whitespace() {
                     let alt = Cell::new(false);
-                    coords(t, &alt).into_iter().next().map(|p| (p, alt.get()))
-                })
-            });
+                    if let Some(p) = coords(t, &alt, &out.losses.unreadable).into_iter().next() {
+                        if first.is_none() {
+                            first = Some((p, alt.get()));
+                        } else {
+                            out.losses.excess_points += 1;
+                        }
+                    }
+                }
+            }
             if let Some((p, alt)) = first {
                 out.zm[0].set(out.zm[0].get() || alt);
                 out.points.push(p);
@@ -322,50 +432,77 @@ fn geometry(n: &Node, out: &mut Parts, depth: usize) {
         }
         "LineString" | "LinearRing" => {
             let alt = Cell::new(false);
-            let c = child_text(n, "coordinates").map(|c| coords(&c, &alt)).unwrap_or_default();
+            let text = child_text(n, "coordinates");
+            let c = text.as_deref().map(|c| coords(c, &alt, &out.losses.unreadable)).unwrap_or_default();
             if c.len() >= 2 {
                 out.zm[1].set(out.zm[1].get() || alt.get());
                 out.lines.push(c);
+            } else if text.is_some() {
+                out.losses.short_lines += 1;
             }
         }
         "Polygon" => {
             let ring = |b: Node| {
+                let text = child(&b, "LinearRing").and_then(|r| child_text(&r, "coordinates"))?;
                 let alt = Cell::new(false);
-                let r = child(&b, "LinearRing").and_then(|r| child_text(&r, "coordinates")).map(|c| coords(&c, &alt));
-                r.filter(|c| c.len() >= 3).map(|c| (c, alt.get()))
+                Some((coords(&text, &alt, &out.losses.unreadable), alt.get()))
             };
-            if let Some((outer, mut alt)) = child(n, "outerBoundaryIs").and_then(ring) {
-                let mut rings = vec![outer];
-                for (r, a) in n.children().filter(|c| c.is_element() && local(c) == "innerBoundaryIs").filter_map(ring) {
-                    alt |= a;
-                    rings.push(r);
+            let outer = child(n, "outerBoundaryIs").and_then(ring);
+            let mut has_coordinates = outer.is_some();
+            let mut kept = outer.filter(|(r, _)| r.len() >= 3).map(|(r, alt)| (vec![r], alt));
+            // Read every hole even if the outer ring failed. Valid holes lost with their
+            // polygon are covered by the polygon count, not called unreadable holes.
+            for inner in n.children().filter(|c| c.is_element() && local(c) == "innerBoundaryIs") {
+                if let Some((r, a)) = ring(inner) {
+                    has_coordinates = true;
+                    if r.len() < 3 {
+                        out.losses.holes += 1;
+                    } else if let Some((rings, alt)) = &mut kept {
+                        *alt |= a;
+                        rings.push(r);
+                    }
                 }
+            }
+            if let Some((rings, alt)) = kept {
                 out.zm[2].set(out.zm[2].get() || alt);
                 out.polygons.push(rings);
+            } else if has_coordinates {
+                out.losses.polygons += 1;
             }
         }
         // A track: gx:coord elements of "lon lat alt".
         "Track" => {
             let mut alt = false;
-            let c: Vec<Coord> = n
-                .children()
-                .filter(|c| c.is_element() && local(c) == "coord")
-                .filter_map(|c| {
-                    let t = text_of(&c);
+            let mut has_coordinates = false;
+            let mut c = Vec::new();
+            for node in n.children().filter(|c| c.is_element() && local(c) == "coord") {
+                let t = text_of(&node);
+                if t.is_empty() {
+                    continue;
+                }
+                has_coordinates = true;
+                let parsed = (|| {
                     let mut it = t.split_whitespace();
                     let x = it.next()?.parse::<f64>().ok()?;
                     let y = it.next()?.parse::<f64>().ok()?;
-                    // A track keeps any finite point, as it did before; only a kept point's altitude counts.
+                    // A track keeps any finite coordinate, without the longitude/latitude range check.
                     if !(x.is_finite() && y.is_finite()) {
                         return None;
                     }
                     alt |= it.next().and_then(|z| z.parse::<f64>().ok()).is_some_and(|z| z != 0.0);
                     Some(Coord::new(x, y))
-                })
-                .collect();
+                })();
+                if let Some(p) = parsed {
+                    c.push(p);
+                } else {
+                    out.losses.unreadable.set(out.losses.unreadable.get() + 1);
+                }
+            }
             if c.len() >= 2 {
                 out.zm[1].set(out.zm[1].get() || alt);
                 out.lines.push(c);
+            } else if has_coordinates {
+                out.losses.short_lines += 1;
             }
         }
         "MultiGeometry" | "MultiTrack" => {
@@ -401,6 +538,23 @@ impl Reader {
                     }
                 }
                 _ => {}
+            }
+        }
+    }
+
+    /// Adds declared headers after populated keys, so empty declarations cannot displace
+    /// fields with values at the column cap. It retains only the existing bounded key list.
+    fn collect_fields(&mut self, root: Node) {
+        for schema in root.descendants().filter(|n| n.is_element() && local(n) == "Schema") {
+            for field in schema.children().filter(|f| f.is_element() && local(f) == "SimpleField") {
+                let Some(name) = field.attribute("name").filter(|n| !n.trim().is_empty()) else { continue };
+                if !self.keys.iter().any(|k| k == name) {
+                    if self.keys.len() >= MAX_KEYS {
+                        self.dropped_keys += 1;
+                    } else {
+                        self.keys.push(name.to_string());
+                    }
+                }
             }
         }
     }
@@ -463,19 +617,26 @@ impl Reader {
         for g in pm.children().filter(|c| c.is_element()) {
             geometry(&g, &mut parts, 0);
         }
+        // A placemark left out whole is said as one; only a kept one's parts left out are its
+        // geometry's loss.
+        let losses = std::mem::take(&mut parts.losses);
         let mut data = Vec::new();
+        let mut string_indices = Vec::new();
         let mut seen = HashSet::new();
         let mut duplicates = 0usize;
         if let Some(ext) = child(pm, "ExtendedData") {
             for d in ext.descendants().filter(|d| d.is_element()) {
                 let pair = match local(&d) {
-                    "Data" => {
-                        d.attribute("name").map(|k| (k.to_string(), child(&d, "value").map(|v| data_text(&v, k)).unwrap_or_default()))
-                    }
-                    "SimpleData" => d.attribute("name").map(|k| (k.to_string(), data_text(&d, k))),
+                    "Data" => d.attribute("name").map(|k| {
+                        let value = child(&d, "value");
+                        let string = value.as_ref().is_some_and(explicit_string);
+                        let text = value.map(|v| if string { raw_text_of(&v) } else { data_text(&v, k) }).unwrap_or_default();
+                        (k.to_string(), text, string)
+                    }),
+                    "SimpleData" => d.attribute("name").map(|k| (k.to_string(), data_text(&d, k), false)),
                     _ => None,
                 };
-                if let Some((k, v)) = pair.filter(|(k, _)| !k.trim().is_empty()) {
+                if let Some((k, v, string)) = pair.filter(|(k, _, _)| !k.trim().is_empty()) {
                     // The attribute reader uses the first entry for a key. Count and discard
                     // later entries here, including duplicates across Data and SimpleData and
                     // names past the column cap.
@@ -491,6 +652,9 @@ impl Reader {
                         }
                         self.keys.push(k.clone());
                     }
+                    if string {
+                        string_indices.push(data.len());
+                    }
                     data.push((k, v));
                 }
             }
@@ -502,10 +666,20 @@ impl Reader {
         // A placemark mixing kinds (a MultiGeometry of a point and a line) gives one feature per
         // kind, each in its layer.
         let mut any = false;
-        let mut push = |geometry: Geometry, zm: &Cell<bool>, rows: &mut Vec<Row>| {
+        let mut push = |geometry: Geometry, zm: &Cell<bool>, rows: &mut Vec<Row>, typed: &mut HashSet<String>| {
             any = true;
+            // Only retained rows affect inference, and each geometry layer is typed separately.
+            // The temporary indices avoid another string copy for each placemark's annotation.
+            for index in &string_indices {
+                if let Some((key, _)) = data.get(*index)
+                    && !typed.contains(key)
+                {
+                    typed.insert(key.clone());
+                }
+            }
             rows.push(Row {
                 geometry,
+                id: pm.attribute("id").map(str::to_string),
                 name: name.clone(),
                 description: description.clone(),
                 folder: folder.clone(),
@@ -516,14 +690,17 @@ impl Reader {
         };
         match parts.points.as_slice() {
             [] => {}
-            [p] => push(Geometry::Point(*p), &parts.zm[0], &mut self.rows),
-            _ => push(Geometry::MultiPoint(parts.points), &parts.zm[0], &mut self.rows),
+            [p] => push(Geometry::Point(*p), &parts.zm[0], &mut self.rows, &mut self.string_keys[0]),
+            _ => push(Geometry::MultiPoint(parts.points), &parts.zm[0], &mut self.rows, &mut self.string_keys[0]),
         }
         if !parts.lines.is_empty() {
-            push(Geometry::Line(parts.lines), &parts.zm[1], &mut self.rows);
+            push(Geometry::Line(parts.lines), &parts.zm[1], &mut self.rows, &mut self.string_keys[1]);
         }
         if !parts.polygons.is_empty() {
-            push(Geometry::Polygon(parts.polygons), &parts.zm[2], &mut self.rows);
+            push(Geometry::Polygon(parts.polygons), &parts.zm[2], &mut self.rows, &mut self.string_keys[2]);
+        }
+        if any {
+            self.geometry_losses.add(&losses);
         }
         if !any {
             self.skipped += 1;
@@ -543,6 +720,11 @@ impl Reader {
             Field::new("folder", FieldType::Text),
             Field::new("style", FieldType::Text),
         ];
+        let has_ids = self.rows.iter().any(|r| r.id.is_some());
+        if has_ids {
+            fields.push(Field::new("id", FieldType::Text));
+        }
+        let fixed_fields = fields.len();
         // Each extended data key's column, as (key, column name). A key named like one of those,
         // ignoring case, is left out when it only repeats that column (an exported name field
         // does), else kept under a free name.
@@ -560,9 +742,14 @@ impl Reader {
                     0 => r.name.as_deref(),
                     1 => r.description.as_deref(),
                     2 => Some(r.folder.as_str()),
-                    _ => r.style.as_deref(),
+                    3 => r.style.as_deref(),
+                    _ => r.id.as_deref(),
                 };
-                r.data.iter().find(|(dk, _)| dk == k).is_none_or(|(_, v)| v == fixed.unwrap_or_default())
+                r.data.iter().find(|(dk, _)| dk == k).is_none_or(|(_, v)| match fixed {
+                    Some(fixed) => v == fixed,
+                    // An explicit empty Data id differs from an absent source identifier.
+                    None => i != 4 && v.is_empty(),
+                })
             };
             if (i != 1 || k == "description") && self.rows.iter().all(repeats) {
                 continue;
@@ -586,6 +773,9 @@ impl Reader {
                     if r.folder.is_empty() { Value::Null } else { Value::Text(r.folder.clone()) },
                     r.style.clone().map(Value::Text).unwrap_or_default(),
                 ];
+                if has_ids {
+                    attrs.push(r.id.clone().map(Value::Text).unwrap_or_default());
+                }
                 attrs.extend(
                     keys.iter()
                         .map(|(k, _)| r.data.iter().find(|(dk, _)| dk == k).map(|(_, v)| Value::Text(v.clone())).unwrap_or_default()),
@@ -598,23 +788,41 @@ impl Reader {
                 ds.push_next(Some(r.geometry.clone()), attrs);
                 zm_rows += usize::from(r.zm);
             }
-            // Extended data is typed; names, descriptions, folders and style ids stay text.
-            crate::io::type_text_columns(&mut ds, &["name", "description", "folder", "style"]);
+            // Fixed columns and this layer's explicitly typed strings stay text; other data
+            // is inferred from its own retained rows, even when only one kind is present.
+            let string_keys = match *kind {
+                GeometryType::Point => &self.string_keys[0],
+                GeometryType::Polyline => &self.string_keys[1],
+                _ => &self.string_keys[2],
+            };
+            crate::io::type_text_columns_keeping(&mut ds, |column, _| {
+                column < fixed_fields || keys.get(column - fixed_fields).is_some_and(|(key, _)| string_keys.contains(key))
+            });
             let mut report = ReadReport::default();
             // The notes go with the first layer only.
             if i == 0 {
+                self.geometry_losses.report(name, &mut report);
                 report.skipped = self.skipped;
                 if self.skipped > 0 {
-                    report.messages.push(format!("{name}: {} placemarks without a geometry RustGIS draws were skipped", self.skipped));
+                    report.messages.push(crate::loss::Note::loss(
+                        crate::loss::LossCode::DroppedFeature,
+                        format!("{name}: {} placemarks without a geometry RustGIS draws were skipped", self.skipped),
+                    ));
                 }
                 if self.duplicate_entries > 0 {
-                    report.messages.push(format!(
-                        "{name}: {} repeated ExtendedData entries in {} placemarks were left out",
-                        self.duplicate_entries, self.duplicate_placemarks
+                    report.messages.push(crate::loss::Note::loss(
+                        crate::loss::LossCode::DroppedValue,
+                        format!(
+                            "{name}: {} repeated ExtendedData entries in {} placemarks were left out",
+                            self.duplicate_entries, self.duplicate_placemarks
+                        ),
                     ));
                 }
                 if self.dropped_keys > 0 {
-                    report.messages.push(format!("{name}: extended data past {MAX_KEYS} distinct names was left out"));
+                    report.messages.push(crate::loss::Note::loss(
+                        crate::loss::LossCode::DroppedOverLimit,
+                        format!("{name}: extended data past {MAX_KEYS} distinct names was left out"),
+                    ));
                 }
                 if !renamed.is_empty() {
                     let listed: Vec<String> = renamed
@@ -628,15 +836,19 @@ impl Reader {
                     } else {
                         format!("{} extended data names were", renamed.len())
                     };
+                    let columns = if has_ids { "name, description, folder, style and id" } else { "name, description, folder and style" };
                     report.messages.push(format!(
-                        "{name}: {count} renamed, as RustGIS gives every placemark a name, description, folder and style column: {}{more}",
+                        "{name}: {count} renamed, as RustGIS gives every placemark a {columns} column: {}{more}",
                         listed.join(", ")
                     ));
                 }
             }
             if zm_rows > 0 {
                 ds.zm_dropped = true;
-                report.messages.push(format!("{}: {}", ds.name, crate::zm_note(Some(zm_rows as u64))));
+                report.messages.push(crate::loss::Note::loss(
+                    crate::loss::LossCode::DroppedZm,
+                    format!("{}: {}", ds.name, crate::zm_note(Some(zm_rows as u64))),
+                ));
             }
             let styles = used.into_iter().filter_map(|id| self.styles.get(&id).map(|s| (id, *s))).collect();
             out.push(Layer { dataset: ds, report, styles });
@@ -648,6 +860,140 @@ impl Reader {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A retained point makes discarded sibling geometry observable in both KML containers.
+    fn mixed_geometry_layers(geometry: &str, ext: &str) -> Vec<Layer> {
+        let xml = format!(
+            r#"<kml xmlns:gx="http://www.google.com/kml/ext/2.2"><Placemark><name>kept</name><MultiGeometry><Point><coordinates>1,2</coordinates></Point>{geometry}</MultiGeometry></Placemark></kml>"#
+        );
+        let bytes = if ext == "kmz" { crate::zip::write(&[("doc.kml".into(), xml.into_bytes())]).unwrap() } else { xml.into_bytes() };
+        read(&format!("a.{ext}"), &bytes).unwrap()
+    }
+
+    #[test]
+    fn xml_loss_polygon_without_outer_ring_counts_its_rings() {
+        let geometry = r#"<Polygon><outerBoundaryIs><LinearRing><coordinates>0,0,8 bad</coordinates></LinearRing></outerBoundaryIs><innerBoundaryIs><LinearRing><coordinates>1,1,99 2,1 2,2</coordinates></LinearRing></innerBoundaryIs><innerBoundaryIs><LinearRing><coordinates>bad</coordinates></LinearRing></innerBoundaryIs></Polygon><Polygon><innerBoundaryIs><LinearRing><coordinates>1,1 2,1 2,2</coordinates></LinearRing></innerBoundaryIs></Polygon>"#;
+        for ext in ["kml", "kmz"] {
+            let layers = mixed_geometry_layers(geometry, ext);
+            assert_eq!(layers.len(), 1);
+            assert_eq!(layers[0].dataset.features.len(), 1);
+            assert_eq!(layers[0].dataset.features[0].geometry, Some(Geometry::Point(Coord::new(1.0, 2.0))));
+            assert_eq!(layers[0].dataset.features[0].attrs[0], Value::Text("kept".into()));
+            assert!(!layers[0].dataset.zm_dropped, "discarded rings do not set a retained point's altitude flag");
+            assert_eq!(
+                layers[0].report.messages.texts().collect::<Vec<_>>(),
+                [
+                    "a: 2 unreadable KML coordinate tuples were left out",
+                    "a: 1 unreadable KML polygon hole was left out",
+                    "a: 2 KML polygons without a usable outer ring were left out"
+                ]
+            );
+            use crate::loss::LossCode::{DroppedGeometry, DroppedRing};
+            let codes: Vec<_> = layers[0].report.messages.iter().map(|m| m.loss).collect();
+            assert_eq!(codes, [Some(DroppedGeometry), Some(DroppedRing), Some(DroppedGeometry)]);
+            for clean in [
+                "<Polygon/>",
+                "<Polygon><outerBoundaryIs><LinearRing><coordinates> </coordinates></LinearRing></outerBoundaryIs><innerBoundaryIs/><innerBoundaryIs><LinearRing><coordinates> </coordinates></LinearRing></innerBoundaryIs></Polygon>",
+                "<Polygon><outerBoundaryIs><LinearRing><coordinates>0,0 4,0 4,4 0,0</coordinates></LinearRing></outerBoundaryIs><innerBoundaryIs><LinearRing><coordinates>1,1 2,1 2,2</coordinates></LinearRing></innerBoundaryIs></Polygon>",
+            ] {
+                assert!(mixed_geometry_layers(clean, ext).iter().all(|l| l.report.messages.is_empty()), "{clean}");
+            }
+        }
+    }
+
+    #[test]
+    fn xml_loss_track_counts_nonempty_bad_coordinates() {
+        let geometry = "<gx:Track><gx:coord>0 0</gx:coord><gx:coord>bad 1</gx:coord><gx:coord>2 2</gx:coord></gx:Track><gx:Track><gx:coord>3 3 99</gx:coord><gx:coord> </gx:coord></gx:Track><gx:Track><gx:coord>bad</gx:coord></gx:Track>";
+        for ext in ["kml", "kmz"] {
+            let layers = mixed_geometry_layers(geometry, ext);
+            assert_eq!(layers.len(), 2);
+            assert_eq!(layers[0].dataset.features[0].geometry, Some(Geometry::Point(Coord::new(1.0, 2.0))));
+            assert_eq!(
+                layers[1].dataset.features[0].geometry,
+                Some(Geometry::Line(vec![vec![Coord::new(0.0, 0.0), Coord::new(2.0, 2.0)]]))
+            );
+            assert!(layers.iter().all(|l| !l.dataset.zm_dropped && l.dataset.features[0].attrs[0] == Value::Text("kept".into())));
+            assert_eq!(
+                layers[0].report.messages.texts().collect::<Vec<_>>(),
+                [
+                    "a: 2 unreadable KML coordinate tuples were left out",
+                    "a: 2 KML line parts with fewer than two usable coordinates were left out"
+                ]
+            );
+            assert!(layers[1].report.messages.is_empty());
+            let clean = mixed_geometry_layers(
+                "<gx:Track/><gx:Track><gx:coord> </gx:coord><gx:coord/></gx:Track><gx:Track><gx:coord>200 100</gx:coord><gx:coord>201 101</gx:coord></gx:Track>",
+                ext,
+            );
+            assert!(
+                clean.iter().all(|l| l.report.messages.is_empty()),
+                "empty tracks stay quiet; finite track coordinates keep their existing range policy"
+            );
+            assert_eq!(
+                clean[1].dataset.features[0].geometry,
+                Some(Geometry::Line(vec![vec![Coord::new(200.0, 100.0), Coord::new(201.0, 101.0)]]))
+            );
+        }
+    }
+
+    /// A placemark left out whole is said once, as one: the parts of it that couldn't be read
+    /// aren't also a kept placemark's geometry loss.
+    #[test]
+    fn a_placemark_left_out_whole_is_said_once() {
+        let layers = read(
+            "a.kml",
+            br#"<kml><Placemark><LineString><coordinates>x,y 1,2</coordinates></LineString></Placemark><Placemark><Point><coordinates>1,2</coordinates></Point></Placemark></kml>"#,
+        )
+        .unwrap();
+        let said: Vec<_> = layers.iter().flat_map(|l| l.report.messages.iter().map(|m| (m.as_str(), m.loss))).collect();
+        assert_eq!(said, [("a: 1 placemarks without a geometry RustGIS draws were skipped", Some(crate::loss::LossCode::DroppedFeature))]);
+    }
+
+    #[test]
+    fn xml_loss_partial_geometry_losses_are_counted() {
+        let xml = br#"<kml><Placemark><name>kept</name><MultiGeometry>
+<Point><coordinates>1,2 3,4 5,6</coordinates></Point>
+<LineString><coordinates>0,0 bad 2,2</coordinates></LineString>
+<LineString><coordinates>8,8</coordinates></LineString>
+<Polygon><outerBoundaryIs><LinearRing><coordinates>0,0 4,0 4,4 0,0</coordinates></LinearRing></outerBoundaryIs>
+<innerBoundaryIs><LinearRing><coordinates>1,1 x,y</coordinates></LinearRing></innerBoundaryIs>
+</Polygon></MultiGeometry></Placemark></kml>"#;
+        for ext in ["kml", "kmz"] {
+            let bytes = if ext == "kmz" { crate::zip::write(&[("doc.kml".into(), xml.to_vec())]).unwrap() } else { xml.to_vec() };
+            let layers = read(&format!("a.{ext}"), &bytes).unwrap();
+            assert_eq!(layers.len(), 3);
+            assert_eq!(layers[0].dataset.features[0].geometry, Some(Geometry::Point(Coord::new(1.0, 2.0))));
+            assert_eq!(
+                layers[1].dataset.features[0].geometry,
+                Some(Geometry::Line(vec![vec![Coord::new(0.0, 0.0), Coord::new(2.0, 2.0)]]))
+            );
+            assert_eq!(
+                layers[2].dataset.features[0].geometry,
+                Some(Geometry::Polygon(vec![vec![vec![
+                    Coord::new(0.0, 0.0),
+                    Coord::new(4.0, 0.0),
+                    Coord::new(4.0, 4.0),
+                    Coord::new(0.0, 0.0)
+                ]]]))
+            );
+            assert!(layers.iter().all(|l| l.dataset.features[0].attrs[0] == Value::Text("kept".into())));
+            let messages: Vec<_> = layers.iter().flat_map(|l| l.report.messages.iter().map(|m| m.as_str())).collect();
+            assert_eq!(
+                messages,
+                [
+                    "a: 2 unreadable KML coordinate tuples were left out",
+                    "a: 1 unreadable KML polygon hole was left out",
+                    "a: 1 KML line part with fewer than two usable coordinates was left out",
+                    "a: 2 excess KML Point coordinate tuples were left out"
+                ]
+            );
+            use crate::loss::LossCode::{DroppedGeometry, DroppedRing};
+            let codes: Vec<_> = layers.iter().flat_map(|l| l.report.messages.iter().map(|m| m.loss)).collect();
+            assert_eq!(codes, [Some(DroppedGeometry), Some(DroppedRing), Some(DroppedGeometry), Some(DroppedGeometry)]);
+        }
+        let clean = read("a.kml", br#"<kml><Placemark><MultiGeometry><Point><coordinates>1,2</coordinates></Point><LineString/><LineString><coordinates> </coordinates></LineString><Polygon><outerBoundaryIs><LinearRing><coordinates>0,0 4,0 4,4 0,0</coordinates></LinearRing></outerBoundaryIs><innerBoundaryIs/><innerBoundaryIs><LinearRing><coordinates> </coordinates></LinearRing></innerBoundaryIs></Polygon></MultiGeometry></Placemark></kml>"#).unwrap();
+        assert!(clean[0].report.messages.is_empty());
+    }
 
     /// A KMZ's overlays of one picture are copied within the archive's budget; those past it are
     /// left out and counted apart from those that can't be drawn.
@@ -703,7 +1049,11 @@ mod tests {
         let layers = read("duplicates.kml", xml.as_bytes()).unwrap();
         assert_eq!(layers.len(), 2);
         let messages: Vec<_> = layers.iter().flat_map(|l| &l.report.messages).collect();
-        assert_eq!(messages, ["duplicates: 4 repeated ExtendedData entries in 2 placemarks were left out"]);
+        assert_eq!(
+            messages.iter().map(|m| m.as_str()).collect::<Vec<_>>(),
+            ["duplicates: 4 repeated ExtendedData entries in 2 placemarks were left out"]
+        );
+        assert_eq!(messages[0].loss, Some(crate::loss::LossCode::DroppedValue));
         for layer in &layers {
             let ds = &layer.dataset;
             assert_eq!(ds.value(0, ds.field_index("n").unwrap()), &Value::Int(0));
@@ -739,6 +1089,21 @@ mod tests {
         assert!(messages.iter().any(|m| m.contains("distinct names")), "{messages:?}");
     }
 
+    /// Schema-only headers fill remaining capacity after populated data, regardless of their
+    /// earlier position in the document; the omitted headers are still reported.
+    #[test]
+    fn declared_empty_headers_do_not_displace_populated_kml_keys() {
+        let fields = (0..=MAX_KEYS).map(|i| format!("<SimpleField name=\"empty{i}\" type=\"string\"/>")).collect::<String>();
+        let xml = format!(
+            "<kml><Document><Schema id=\"fields\">{fields}</Schema><Placemark><ExtendedData><Data name=\"important\"><value>7</value></Data></ExtendedData><Point><coordinates>1,2</coordinates></Point></Placemark></Document></kml>"
+        );
+        let layer = read("capped.kml", xml.as_bytes()).unwrap().remove(0);
+        let column = layer.dataset.field_index("important").unwrap();
+        assert_eq!(layer.dataset.value(0, column), &Value::Int(7));
+        assert_eq!(layer.dataset.fields.len(), 4 + MAX_KEYS);
+        assert!(layer.report.messages.iter().any(|n| n.contains("distinct names")), "{:?}", layer.report.messages);
+    }
+
     #[test]
     fn distinct_extended_data_keys_across_placemarks_are_clean() {
         let xml = r#"<kml><Document><Placemark><ExtendedData><Data name="n"><value>0</value></Data>
@@ -758,6 +1123,130 @@ mod tests {
         let ds = &layers[0].dataset;
         let id = ds.field_index("id").unwrap();
         assert_eq!(ds.value(0, id), &Value::Text("12345678901234567891".into()));
+    }
+
+    #[test]
+    fn source_ids_and_declared_empty_columns_survive_kml_round_trips() {
+        let xml = r##"<kml><Document><Schema id="fields"><SimpleField name="empty" type="string"/></Schema>
+          <Placemark id="Permits.001"><ExtendedData><SchemaData schemaUrl="#fields"/></ExtendedData><Point><coordinates>1,2</coordinates></Point></Placemark>
+          <Placemark id="Permits.002"><Point><coordinates>3,4</coordinates></Point></Placemark></Document></kml>"##;
+        let layer = read("permits.kml", xml.as_bytes()).unwrap().remove(0);
+        let ds = &layer.dataset;
+        let id = ds.field_index("id").expect("keep the original opaque identifier");
+        assert_eq!(ds.fields[id].ty, FieldType::Text);
+        assert_eq!(ds.value(0, id), &Value::Text("Permits.001".into()));
+        assert_eq!(ds.value(1, id), &Value::Text("Permits.002".into()));
+        let empty = ds.field_index("empty").expect("keep a declared field with no populated values");
+        assert_eq!(ds.value(0, empty), &Value::Null);
+        assert_eq!(ds.value(1, empty), &Value::Null);
+        assert!(layer.report.messages.is_empty());
+        let exported = crate::interop::to_kml(ds, None).unwrap();
+        let back = read("again.kml", exported.as_bytes()).unwrap().remove(0);
+        assert!(back.dataset.field_index("id_1").is_none());
+        assert_eq!(back.dataset.value(0, back.dataset.field_index("id").unwrap()), &Value::Text("Permits.001".into()));
+        assert!(back.dataset.field_index("empty").is_some());
+    }
+
+    /// Numeric-looking source identifiers are opaque text even when an accepted input id is
+    /// not an XML ID; exporting it as ordinary untyped Data must not change its spelling.
+    #[test]
+    fn numeric_source_identifiers_stay_text_in_kml_and_kmz_round_trips() {
+        let ids = ["123", "1e3", "-7", " 1e3 "];
+        let placemarks = ids
+            .iter()
+            .map(|id| format!("<Placemark id=\"{id}\"><Point><coordinates>1,2</coordinates></Point></Placemark>"))
+            .collect::<String>();
+        let source = format!("<kml>{placemarks}</kml>");
+        let layer = read("source.kml", source.as_bytes()).unwrap().remove(0);
+        let xml = crate::interop::to_kml(&layer.dataset, None).unwrap();
+        for ext in ["kml", "kmz"] {
+            let bytes = if ext == "kmz" {
+                crate::zip::write(&[("doc.kml".into(), xml.as_bytes().to_vec())]).unwrap()
+            } else {
+                xml.as_bytes().to_vec()
+            };
+            let back = read(&format!("again.{ext}"), &bytes).unwrap().remove(0);
+            let id = back.dataset.field_index("id").unwrap();
+            assert_eq!(back.dataset.fields[id].ty, FieldType::Text);
+            for (row, value) in ids.iter().enumerate() {
+                assert_eq!(back.dataset.value(row, id), &Value::Text((*value).into()));
+            }
+        }
+        let untyped = br#"<kml><Placemark><ExtendedData><Data name="id"><value>123</value></Data></ExtendedData><Point><coordinates>1,2</coordinates></Point></Placemark></kml>"#;
+        let plain = read("plain.kml", untyped).unwrap().remove(0);
+        assert_eq!(plain.dataset.value(0, plain.dataset.field_index("id").unwrap()), &Value::Int(123));
+    }
+
+    /// Type annotations use namespace identities, and apply to their exact data key rather
+    /// than every column sharing a case-insensitive spelling.
+    #[test]
+    fn explicit_kml_strings_resolve_namespaces_without_typing_other_keys() {
+        let xml =
+            br#"<kml xmlns:i="http://www.w3.org/2001/XMLSchema-instance" xmlns:t="http://www.w3.org/2001/XMLSchema" xmlns:fake="urn:other">
+          <Placemark><ExtendedData>
+            <Data name="id"><value i:type="t:string"> 1e3 </value></Data>
+            <Data name="ID"><value>7</value></Data>
+            <Data name="other"><value i:type="fake:string">9</value></Data>
+          </ExtendedData><Point><coordinates>1,2</coordinates></Point></Placemark></kml>"#;
+        let layer = read("typed.kml", xml).unwrap().remove(0);
+        assert_eq!(layer.dataset.value(0, layer.dataset.field_index("id").unwrap()), &Value::Text(" 1e3 ".into()));
+        assert_eq!(layer.dataset.value(0, layer.dataset.fields.iter().position(|f| f.name == "ID").unwrap()), &Value::Int(7));
+        assert_eq!(layer.dataset.value(0, layer.dataset.field_index("other").unwrap()), &Value::Int(9));
+    }
+
+    /// Skipped placemarks and other geometry layers cannot determine a retained column's type.
+    #[test]
+    fn explicit_kml_string_types_follow_retained_geometry_layers() {
+        let point = "<Point><coordinates>1,2</coordinates></Point>";
+        let line = "<LineString><coordinates>1,2 2,3</coordinates></LineString>";
+        let polygon =
+            "<Polygon><outerBoundaryIs><LinearRing><coordinates>0,0 1,0 0,1 0,0</coordinates></LinearRing></outerBoundaryIs></Polygon>";
+        for (typed_geometry, plain_geometry, plain_kind) in [
+            ("", point, GeometryType::Point),
+            ("", line, GeometryType::Polyline),
+            ("", polygon, GeometryType::Polygon),
+            (point, line, GeometryType::Polyline),
+            (line, polygon, GeometryType::Polygon),
+        ] {
+            let xml = format!(
+                r#"<kml xmlns:i="http://www.w3.org/2001/XMLSchema-instance" xmlns:t="http://www.w3.org/2001/XMLSchema">
+              <Placemark><ExtendedData><Data name="code"><value i:type="t:string"> 1e3 </value></Data></ExtendedData>{typed_geometry}</Placemark>
+              <Placemark><ExtendedData><Data name="code"><value>7</value></Data></ExtendedData>{plain_geometry}</Placemark></kml>"#
+            );
+            let layers = read("kinds.kml", xml.as_bytes()).unwrap();
+            let plain = &layers.iter().find(|layer| layer.dataset.geometry_type == plain_kind).unwrap().dataset;
+            assert_eq!(plain.value(0, plain.field_index("code").unwrap()), &Value::Int(7));
+            if !typed_geometry.is_empty() {
+                let typed = &layers.iter().find(|layer| layer.dataset.geometry_type != plain_kind).unwrap().dataset;
+                assert_eq!(typed.value(0, typed.field_index("code").unwrap()), &Value::Text(" 1e3 ".into()));
+            }
+        }
+    }
+
+    /// A missing XML id is null, while explicitly empty extended data is present text. Only
+    /// present, equal identifiers coalesce; retaining both columns reports the collision.
+    #[test]
+    fn empty_kml_data_identifier_does_not_repeat_an_absent_xml_identifier() {
+        let xml = br#"<kml xmlns:i="http://www.w3.org/2001/XMLSchema-instance" xmlns:t="http://www.w3.org/2001/XMLSchema">
+          <Placemark id="A"><ExtendedData><Data name="id"><value i:type="t:string">A</value></Data></ExtendedData><Point><coordinates>1,2</coordinates></Point></Placemark>
+          <Placemark><ExtendedData><Data name="id"><value i:type="t:string"></value></Data></ExtendedData><Point><coordinates>3,4</coordinates></Point></Placemark></kml>"#;
+        let layer = read("ids.kml", xml).unwrap().remove(0);
+        let ds = &layer.dataset;
+        assert_eq!(ds.value(1, ds.field_index("id").unwrap()), &Value::Null);
+        let data = ds.field_index("id_1").expect("empty data differs from an absent source id");
+        assert_eq!(ds.value(0, data), &Value::Text("A".into()));
+        assert_eq!(ds.value(1, data), &Value::Text(String::new()));
+        assert_eq!(layer.report.messages.iter().filter(|n| n.contains("'id' → 'id_1'")).count(), 1);
+    }
+
+    #[test]
+    fn source_id_collision_keeps_both_distinct_values_and_names_the_rename() {
+        let xml = br#"<kml><Placemark id="Permits.001"><ExtendedData><Data name="id"><value>different</value></Data></ExtendedData><Point><coordinates>1,2</coordinates></Point></Placemark></kml>"#;
+        let layer = read("permits.kml", xml).unwrap().remove(0);
+        assert_eq!(layer.dataset.value(0, layer.dataset.field_index("id").unwrap()), &Value::Text("Permits.001".into()));
+        assert_eq!(layer.dataset.value(0, layer.dataset.field_index("id_1").unwrap()), &Value::Text("different".into()));
+        assert_eq!(layer.report.messages.len(), 1);
+        assert!(layer.report.messages[0].contains("'id' → 'id_1'"));
     }
 
     #[test]
@@ -784,7 +1273,7 @@ mod tests {
         // have none.
         assert!(layers[0].dataset.zm_dropped && layers[1].dataset.zm_dropped && !layers[2].dataset.zm_dropped);
         let said = format!("trip lines: {}", crate::zm_note(Some(1)));
-        assert!(layers[1].report.messages.contains(&said), "{:?}", layers[1].report.messages);
+        assert!(layers[1].report.messages.says(&said), "{:?}", layers[1].report.messages);
         // The ground overlay has no box: it can't be laid out.
         let (overlays, undrawn, over_budget) = ground_overlays("t.kml", DOC.as_bytes()).unwrap();
         assert_eq!((overlays.len(), undrawn, over_budget), (0, 1, 0));
@@ -852,6 +1341,35 @@ mod tests {
                 ds = back.clone();
             }
         }
+    }
+
+    /// Names, field names and values are held as they are or refused with a count, like a
+    /// description: never cleaned without a word, and never written as XML that can't be read.
+    #[test]
+    fn unrepresentable_characters_elsewhere_are_refused_and_legal_ones_kept() {
+        let layer = |name: &str, value: &str| {
+            let mut ds =
+                Dataset::new("places", GeometryType::Point, vec![Field::new("name", FieldType::Text), Field::new("note", FieldType::Text)]);
+            ds.push(Some(Geometry::Point(Coord::new(1.0, 2.0))), vec![Value::Text(name.into()), Value::Text(value.into())]);
+            ds
+        };
+        let error = crate::interop::to_kml(&layer("ok", "a\u{1}b\u{ffff}c"), Some(0)).unwrap_err().to_string();
+        assert!(error.contains("field 'note': 2 character(s)") && error.contains("U+0001"), "{error}");
+        let error = crate::interop::to_kml(&layer("a\u{fffe}", "ok"), Some(0)).unwrap_err().to_string();
+        assert!(error.contains("'name': 1 character(s)") && error.contains("U+FFFE"), "{error}");
+        let error = crate::interop::to_gpx(&layer("a\u{1}", "ok"), Some(0)).unwrap_err().to_string();
+        assert!(error.starts_with("GPX: places") && error.contains("name: 1 character(s)"), "{error}");
+        let mut bad_field = layer("ok", "ok");
+        bad_field.fields[1].name = "n\u{2}".into();
+        assert!(crate::interop::to_kml(&bad_field, Some(0)).unwrap_err().to_string().contains("field name"));
+        // Characters XML 1.0 holds (DEL, C1 controls) are kept, and the file reads back.
+        let legal = "a\u{7f}b\u{85}c";
+        let xml = crate::interop::to_kml(&layer(legal, legal), Some(0)).unwrap();
+        roxmltree::Document::parse(&xml).unwrap();
+        let back = read("places.kml", xml.as_bytes()).unwrap();
+        let ds = &back[0].dataset;
+        assert_eq!(ds.value(0, ds.field_index("note").unwrap()), &Value::Text(legal.into()));
+        roxmltree::Document::parse(&crate::interop::to_gpx(&layer(legal, legal), Some(0)).unwrap()).unwrap();
     }
 
     #[test]

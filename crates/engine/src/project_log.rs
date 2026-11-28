@@ -629,11 +629,51 @@ fn is_zero(value: &u64) -> bool {
 }
 
 impl LogEntry {
-    /// Keeps whole fingerprints, counting those cut rather than shortening their identities.
+    /// Keeps whole fingerprints, counting those cut rather than shortening their identities. The
+    /// marks saying a list is incomplete there ([`Fingerprint::incomplete`]) are kept first, in
+    /// their place: cut, the list would look complete.
+    ///
+    /// [`Fingerprint::incomplete`]: rustgis_data::provenance::Fingerprint::incomplete
     fn bound_inputs(&mut self) {
         let omitted = self.inputs.len().saturating_sub(LOG_LIST_ITEMS);
+        if omitted > 0 {
+            let marks = self.inputs.iter().filter(|i| i.incomplete.is_some()).count().min(LOG_LIST_ITEMS);
+            let mut others = LOG_LIST_ITEMS - marks;
+            let mut kept_marks = marks;
+            self.inputs.retain(|i| {
+                if i.incomplete.is_some() && kept_marks > 0 {
+                    kept_marks -= 1;
+                    true
+                } else if i.incomplete.is_none() && others > 0 {
+                    others -= 1;
+                    true
+                } else {
+                    false
+                }
+            });
+        }
         self.inputs.truncate(LOG_LIST_ITEMS);
         self.inputs_omitted = self.inputs_omitted.saturating_add(u64::try_from(omitted).unwrap_or(u64::MAX));
+    }
+
+    /// Its parameters as one line of JSON: none for no parameters.
+    pub fn params_text(&self) -> String {
+        match &self.params {
+            Value::Null => String::new(),
+            Value::Object(m) if m.is_empty() => String::new(),
+            p => p.to_string(),
+        }
+    }
+
+    /// A Script pane line for it: its command and parameters, as History's Copy as Command writes
+    /// one. Undo and redo alone: what the log keeps of them is the step's label, not a parameter.
+    pub fn script_line(&self) -> String {
+        let params = self.params_text();
+        if params.is_empty() || matches!(self.command.as_str(), "edit.undo" | "edit.redo") {
+            self.command.clone()
+        } else {
+            format!("{} {params}", self.command)
+        }
     }
 
     /// When it started, as `2026-10-30 14:05:09` (UTC).

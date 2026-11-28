@@ -4,7 +4,7 @@ members = ["crates/*", "apps/*", "xtask"]
 default-members = ["crates/*", "apps/rustgis", "apps/rustgis-cli", "xtask"]
 
 [workspace.package]
-version = "0.7.0"
+version = "0.8.0"
 edition = "2024"
 license = "Apache-2.0"
 rust-version = "1.92"
@@ -46,10 +46,21 @@ geo = "0.33"
 geographiclib-rs = { version = "0.2", default-features = false }
 # A5, the equal-area pentagonal DGGS (opengeos/RustGIS#551)
 a5 = "1"
+# H3 hexagons and S2 cells for Generate Tessellation; both pure Rust and build for wasm32
+h3o = { version = "0.11", features = ["geo"] }
+s2 = { version = "0.2", default-features = false }
 shapefile = { version = "0.9", features = ["encoding_rs", "yore"] }
 encoding_rs = "0.8"
 csv = "1"
 tiny-skia = "0.12"
+# Picture markers drawn from SVG (opengeos/RustGIS#2266): no text, fonts, compressed SVG or raster
+# images, so an SVG reads no files and passes no image caps. 0.50 bounds how deep it nests.
+resvg = { version = "0.50", default-features = false }
+# What resvg's reader (usvg) builds an SVG's paths and arcs with and matches its style sheets with,
+# read ahead to bound it (crates/render/src/picture/svg.rs): the versions it already brings in.
+svgtypes = "0.16"
+simplecss = "0.2.2"
+kurbo = "0.13"
 # GPU map backend: vertex data shared with wgpu in ui-egui (derive only; unsafe stays forbidden).
 bytemuck = { version = "1", features = ["derive"] }
 # GPU map backend: polygon/line tessellation for the GPU scene (same major as SpatialOS's 1.x).
@@ -71,9 +82,8 @@ weezl = "0.2"
 # The tests' Zstandard-compressed GeoTIFFs (the version the tiff crate decodes with).
 zstd = { version = "0.14", default-features = false }
 # Coordinate systems and transformations: EPSG, ESRI and IAU tables, datum shifts and grids, in pure
-# Rust (opengeos/RustGIS#2032). From opengeos/terrio until a release after terrio-crs 0.2.4 carries
-# the WKT reading RustGIS uses (opengeos/terrio#1012).
-terrio-crs = { git = "https://github.com/opengeos/terrio", rev = "bbc0aaef92c21844c4adfaa8808e9ba15f0faa8f", default-features = false }
+# Rust (opengeos/RustGIS#2032).
+terrio-crs = { version = "0.3.0", default-features = false }
 base64 = "0.23"
 # Deflate for PDF image streams.
 miniz_oxide = "0.9"
@@ -101,7 +111,7 @@ arrow-schema = { version = "60", default-features = false }
 bytes = "1"
 flatgeobuf = { version = "6", default-features = false }
 geozero = { version = "0.15", default-features = false, features = ["with-wkb"] }
-rusqlite = { version = "0.41", features = ["bundled", "functions", "hooks"] }
+rusqlite = { version = "0.43", features = ["bundled", "functions", "hooks"] }
 # PostgreSQL/PostGIS, in pure Rust: the client, and TLS through rustls (ring, as ureq has it).
 postgres = { version = "0.19", default-features = false }
 tokio-postgres-rustls = { version = "0.14", default-features = false, features = ["ring"] }
@@ -115,7 +125,7 @@ tokio-util = { version = "0.7", default-features = false, features = ["compat"] 
 webpki-roots = "1"
 # Excel and OpenDocument spreadsheets, in pure Rust (the browser too).
 calamine = { version = "0.38", default-features = false }
-laz = { version = "0.13", default-features = false }
+laz = { version = "0.14", default-features = false }
 # Zarr chunk codecs, in pure Rust (the browser too): LZ4 (blosc's usual codec; already in the
 # build through parquet) and a zstd decoder.
 lz4_flex = { version = "0.14", default-features = false, features = ["std", "safe-decode", "checked-decode"] }
@@ -152,8 +162,27 @@ type_complexity = "allow"
 [profile.dev.package."*"]
 opt-level = 2
 
+# Keep dev/test compilation fast for UI, engine, CLI and test binaries while keeping the
+# compute-heavy geometry, data, analysis and rendering crates optimized so tests stay fast.
+# `rustgis-render` uses opt-level 2 to avoid the Windows ARM64 codegen bug at opt-level 1 (#1222).
 [profile.dev]
+opt-level = 0
+
+[profile.dev.package.rustgis-geom]
 opt-level = 1
+
+[profile.dev.package.rustgis-data]
+opt-level = 1
+
+[profile.dev.package.rustgis-analysis]
+opt-level = 1
+
+# `rustgis-plugins` (wasmi 2) hits `0xc0000005` access violations on x86_64-pc-windows-msvc at opt-level 0.
+[profile.dev.package.rustgis-plugins]
+opt-level = 1
+
+[profile.dev.package.rustgis-render]
+opt-level = 2
 
 [profile.release]
 opt-level = 3
