@@ -10,16 +10,18 @@
 //! `missing_value`) is the no-data value and `scale_factor`/`add_offset` are applied.
 //!
 //! Georeferencing: CF one-dimensional `lat`/`lon` (`latitude`/`longitude`, `y`/`x` in degrees)
-//! coordinate variables beside it, or an HDF-EOS5 geographic grid's `StructMetadata.0`. Anything
-//! else (swaths with two-dimensional latitude/longitude arrays, projected grids) opens as a scan,
-//! with its pixels shown but unplaced, and says so.
+//! coordinate variables beside it, an HDF-EOS5 grid's `StructMetadata.0` (its GCTP projection),
+//! or an HDF-EOS5 swath's latitude/longitude, resampled onto a latitude/longitude grid
+//! ([`swath`]). Anything else opens as a scan, with its pixels shown but unplaced, and says so.
 
-use hdf5_reader::messages::datatype::Datatype;
 use hdf5_reader::group::Group;
+use hdf5_reader::messages::datatype::Datatype;
 use hdf5_reader::{Dataset, Hdf5File, SliceInfo, SliceInfoElem};
 
 use super::{ColorHint, Crs, GeoTransform, Raster, max_samples, unreferenced};
 use crate::{DataError, Result};
+
+mod swath;
 
 /// File extensions read here (NetCDF-4 is HDF5 inside; NetCDF-3 classic files are not).
 pub const EXTENSIONS: &[&str] = &["nc", "nc4", "h5", "hdf5", "he5", "hdf"];
@@ -109,8 +111,22 @@ fn attr_string(ds: &Dataset, name: &str) -> Option<String> {
 fn is_coordinate_name(n: &str) -> bool {
     matches!(
         n.to_ascii_lowercase().as_str(),
-        "lat" | "lon" | "latitude" | "longitude" | "x" | "y" | "time" | "lev" | "level" | "nav_lat" | "nav_lon" | "lat_bnds" | "lon_bnds"
-            | "time_bnds" | "xdim" | "ydim"
+        "lat"
+            | "lon"
+            | "latitude"
+            | "longitude"
+            | "x"
+            | "y"
+            | "time"
+            | "lev"
+            | "level"
+            | "nav_lat"
+            | "nav_lon"
+            | "lat_bnds"
+            | "lon_bnds"
+            | "time_bnds"
+            | "xdim"
+            | "ydim"
     )
 }
 
@@ -122,7 +138,7 @@ struct Found {
 }
 
 /// Every candidate variable, depth first, children by name.
-fn walk(group: &Group, prefix: &str, out: &mut Vec<Found>, depth: usize) {
+fn walk(f: &Hdf5File, group: &Group, prefix: &str, out: &mut Vec<Found>, depth: usize) {
     if depth > 32 {
         return;
     }
@@ -138,13 +154,13 @@ fn walk(group: &Group, prefix: &str, out: &mut Vec<Found>, depth: usize) {
             && dims[dims.len() - 2] > 1
             && !is_coordinate_name(ds.name())
             && attr_string(&ds, "CLASS").is_none_or(|c| !c.starts_with("DIMENSION_SCALE"));
-        if usable {
+        if usable || swath::is_track_field(f, &path, &ds) {
             out.push(Found { path, ds, group: group.clone() });
         }
     }
     for g in groups {
         let p = format!("{prefix}/{}", g.name());
-        walk(&g, &p, out, depth + 1);
+        walk(f, &g, &p, out, depth + 1);
     }
 }
 
@@ -166,7 +182,7 @@ pub fn variables(bytes: &[u8]) -> Result<Vec<String>> {
     let f = Hdf5File::from_bytes(bytes).map_err(|e| fail("HDF5", e))?;
     let root = f.root_group().map_err(|e| fail("HDF5", e))?;
     let mut found = Vec::new();
-    walk(&root, "", &mut found, 0);
+    walk(&f, &root, "", &mut found, 0);
     Ok(found.into_iter().map(|f| f.path).collect())
 }
 
@@ -182,7 +198,7 @@ pub fn read_bytes(file_name: &str, bytes: &[u8], var: Option<&str>) -> Result<Ra
     let f = Hdf5File::from_bytes(bytes).map_err(|e| fail(file_name, e))?;
     let root = f.root_group().map_err(|e| fail(file_name, e))?;
     let mut found = Vec::new();
-    walk(&root, "", &mut found, 0);
+    walk(&f, &root, "", &mut found, 0);
     let count = found.len();
     let pick = match var {
         Some(v) => {
@@ -190,7 +206,7 @@ pub fn read_bytes(file_name: &str, bytes: &[u8], var: Option<&str>) -> Result<Ra
             let i = found
                 .iter()
                 .position(|f| f.path == want || f.path.replace(' ', "_") == want)
-                .ok_or_else(|| fail(file_name, format!("no two- or three-dimensional numeric variable {want}")))?;
+                .ok_or_else(|| fail(file_name, format!("no numeric variable {want} to show")))?;
             found.swap_remove(i)
         }
         None => {
@@ -209,8 +225,15 @@ pub fn read_bytes(file_name: &str, bytes: &[u8], var: Option<&str>) -> Result<Ra
 
 fn read_variable(f: &Hdf5File, bytes: &[u8], stem: &str, v: &Found, mut lost: Vec<String>) -> Result<Raster> {
     let ds = &v.ds;
+    // An HDF-EOS5 swath's field, placed by its swath's latitude/longitude.
+    if let Some(r) = swath::read(f, stem, &v.path, ds, &mut lost) {
+        return r;
+    }
     let dims = ds.shape().to_vec();
     let n = dims.len();
+    if n < 2 {
+        return Err(fail(&v.path, "a one-dimensional variable has no latitude/longitude to place it by"));
+    }
     // An HDF-EOS5 grid's own placement (its GCTP projection, origin and dimension order) first.
     let eos = eos_grid(f, bytes, &v.path, &dims);
     if let Some(Err(why)) = &eos {
@@ -347,7 +370,9 @@ fn cf_grid(group: &Group, dims: &[u64], w: u64, h: u64) -> Option<(GeoTransform,
     let lon = find(&["lon", "longitude", "x", "nav_lon", "xdim"], w)?;
     // `x`/`y` only when they are in degrees.
     for d in [lat, lon] {
-        if matches!(d.name(), "x" | "y" | "X" | "Y") && !attr_string(d, "units").is_some_and(|u| u.to_ascii_lowercase().starts_with("degree")) {
+        if matches!(d.name(), "x" | "y" | "X" | "Y")
+            && !attr_string(d, "units").is_some_and(|u| u.to_ascii_lowercase().starts_with("degree"))
+        {
             return None;
         }
     }
@@ -358,12 +383,7 @@ fn cf_grid(group: &Group, dims: &[u64], w: u64, h: u64) -> Option<(GeoTransform,
     }
     let flip = dlat > 0.0;
     let north = if flip { lat0 + dlat * (h - 1) as f64 } else { lat0 };
-    let t = GeoTransform {
-        origin_x: lon0 - dlon / 2.0,
-        origin_y: north + dlat.abs() / 2.0,
-        pixel_width: dlon,
-        pixel_height: -dlat.abs(),
-    };
+    let t = GeoTransform { origin_x: lon0 - dlon / 2.0, origin_y: north + dlat.abs() / 2.0, pixel_width: dlon, pixel_height: -dlat.abs() };
     t.is_valid().then_some((t, flip))
 }
 
@@ -648,12 +668,20 @@ mod tests {
         let block = "GROUP=GRID_1\n\tGridName=\"MOP03\"\n\tXDim=360\n\tYDim=180\n\tUpperLeftPointMtrs=(-180000000.000000,-90000000.000000)\n\tLowerRightMtrs=(180000000.000000,90000000.000000)\n\tProjection=HE5_GCTP_GEO\n\t\tOBJECT=DataField_1\n\t\t\tDataFieldName=\"T\"\n\t\t\tDimList=(\"XDim\",\"YDim\")\n\t\tEND_OBJECT=DataField_1\n";
         let g = eos_block(block, "T", &[360, 180]).unwrap();
         assert!((g.iy, g.ix) == (1, 0) && g.flip_rows && !g.flip_cols);
-        assert_eq!((g.transform.origin_x, g.transform.origin_y, g.transform.pixel_width, g.transform.pixel_height), (-180.0, 90.0, 1.0, -1.0));
+        assert_eq!(
+            (g.transform.origin_x, g.transform.origin_y, g.transform.pixel_width, g.transform.pixel_height),
+            (-180.0, 90.0, 1.0, -1.0)
+        );
         assert!(eos_block(block, "T", &[180, 360]).is_err(), "a shape that isn't the grid's");
         // A level last, as MOPITT's profiles: (XDim, YDim, Prs).
         let profile = block.replace("(\"XDim\",\"YDim\")", "(\"XDim\",\"YDim\",\"Prs\")");
         assert_eq!(eos_block(&profile, "T", &[360, 180, 9]).map(|g| (g.iy, g.ix)), Ok((1, 0)));
-        let ul = block.replace("ProjParams", "x").replace("Projection=HE5_GCTP_GEO", "Projection=HE5_GCTP_GEO\n\tGridOrigin=HE5_HDFE_GD_UL").replace("(-180000000.000000,-90000000.000000)", "(-180000000.000000,90000000.000000)").replace("(180000000.000000,90000000.000000)", "(180000000.000000,-90000000.000000)").replace("(\"XDim\",\"YDim\")", "(\"YDim\",\"XDim\")");
+        let ul = block
+            .replace("ProjParams", "x")
+            .replace("Projection=HE5_GCTP_GEO", "Projection=HE5_GCTP_GEO\n\tGridOrigin=HE5_HDFE_GD_UL")
+            .replace("(-180000000.000000,-90000000.000000)", "(-180000000.000000,90000000.000000)")
+            .replace("(180000000.000000,90000000.000000)", "(180000000.000000,-90000000.000000)")
+            .replace("(\"XDim\",\"YDim\")", "(\"YDim\",\"XDim\")");
         let g = eos_block(&ul, "T", &[180, 360]).unwrap();
         assert!((g.iy, g.ix) == (0, 1) && !g.flip_rows);
         assert_eq!(transposed(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0], 2, 3), vec![1.0, 3.0, 5.0, 2.0, 4.0, 6.0]);
@@ -674,7 +702,10 @@ mod tests {
             if let Ok(vars) = variables(&bytes) {
                 for v in &vars {
                     let r = crate::raster::read_bytes_page(&name, &bytes, Some(v), true);
-                    eprintln!("  {name} {v}: {}", r.map_or_else(|e| format!("ERROR {e}"), |r| format!("{}x{} {}", r.width, r.height, r.name)));
+                    eprintln!(
+                        "  {name} {v}: {}",
+                        r.map_or_else(|e| format!("ERROR {e}"), |r| format!("{}x{} {}", r.width, r.height, r.name))
+                    );
                 }
             }
             match read_bytes(&name, &bytes, None) {
